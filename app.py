@@ -45,6 +45,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--selftest", metavar="DATEI", help="Selbsttest ausfuehren, Ergebnis in DATEI schreiben")
     ap.add_argument("--shot", metavar="PNG", help="(nur Entwicklung) Screenshot nach dem Selbsttest")
+    ap.add_argument("--quit-after-start", action="store_true", help="Fenster aufbauen und sofort beenden (Startzeit messen)")
     a = ap.parse_args()
     _bundled_ffmpeg()
     import rhythmloop as rl
@@ -53,7 +54,7 @@ def main():
     if not (os.path.exists(ff) or shutil.which(ff)):
         _fatal("ffmpeg wurde nicht gefunden. Bitte die vollständige RhythmLoop-Version verwenden.")
     import gui
-    sys.exit(gui.run(a.selftest, a.shot))
+    sys.exit(gui.run(a.selftest, a.shot, a.quit_after_start))
 
 
 if __name__ == "__main__":

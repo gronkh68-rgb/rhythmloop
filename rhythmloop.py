@@ -217,19 +217,78 @@ def analyze(path, max_frames=ANALYSIS_MAX_FRAMES):
 
 # ---------------------------------------------------------------------- Audio/BPM
 
-def estimate_bpm(path, lo=80.0, hi=160.0, seconds=90):
-    """BPM + Beat-Versatz (Sekunden bis zum ersten Beat) per Spektralfluss + Kamm-Suche."""
-    sr, hop, win = 22050, 512, 1024
-    raw = _run(["ffmpeg", "-v", "error", "-i", path, "-t", str(seconds), "-ac", "1",
-                "-ar", str(sr), "-f", "s16le", "-"]).stdout
-    x = np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
-    if len(x) < win * 8:
-        raise SystemExit("Audio zu kurz fuer BPM-Schaetzung.")
+def _spectral_flux(x, sr, hop, win, fmin=0.0, fmax=None, chunk=2048):
+    """Spektralfluss (Summe der positiven Aenderungen der Log-Magnitude), optional nur im Band fmin..fmax.
+
+    In Bloecken berechnet, damit lange Lieder keinen riesigen Index-Array brauchen.
+    """
     nfr = (len(x) - win) // hop
     w = np.hanning(win).astype(np.float32)
-    idx = np.arange(win)[None, :] + hop * np.arange(nfr)[:, None]
-    mag = np.log1p(10.0 * np.abs(np.fft.rfft(x[idx] * w, axis=1)))
-    flux = np.maximum(0, np.diff(mag, axis=0)).sum(1)
+    lo = int(fmin * win / sr)
+    hi = int(fmax * win / sr) + 1 if fmax else win // 2 + 1
+    mags = []
+    for st in range(0, nfr, chunk):
+        n = min(chunk, nfr - st)
+        idx = np.arange(win)[None, :] + hop * (st + np.arange(n))[:, None]
+        mags.append(np.log1p(10.0 * np.abs(np.fft.rfft(x[idx] * w, axis=1))[:, lo:hi]))
+    mag = np.concatenate(mags)
+    return np.maximum(0, np.diff(mag, axis=0)).sum(1)
+
+
+def _decode_mono(path, sr, seconds=None):
+    cmd = ["ffmpeg", "-v", "error", "-i", path]
+    if seconds:
+        cmd += ["-t", str(seconds)]
+    raw = _run(cmd + ["-ac", "1", "-ar", str(sr), "-f", "s16le", "-"]).stdout
+    return np.frombuffer(raw, np.int16).astype(np.float32) / 32768.0
+
+
+def _grid_hit_rate(onsets, bpm, offset, tol=0.04):
+    """Anteil der Raster-Schlaege, bei denen ein Bass-Hit (+-tol s) liegt: wie gut sitzt das Raster auf den Kicks?"""
+    if len(onsets) < 4:
+        return 0.0
+    on = np.asarray(onsets, dtype=float)
+    beats = np.arange(offset, on[-1], 60.0 / bpm)
+    if len(beats) < 4:
+        return 0.0
+    i = np.searchsorted(on, beats)
+    left = np.abs(beats - on[np.clip(i - 1, 0, len(on) - 1)])
+    right = np.abs(on[np.clip(i, 0, len(on) - 1)] - beats)
+    return float((np.minimum(left, right) <= tol).mean())
+
+
+def estimate_bpm(path, lo=80.0, hi=160.0, seconds=90, band="auto"):
+    """BPM, Takt und Schlag 1. band: "all" (ganzes Spektrum), "bass" (20-160 Hz) oder "auto".
+
+    auto: beides berechnen und das Raster nehmen, das besser auf den Bass-Hits (Kicks) sitzt. Das faengt Lieder
+    ab, in denen z. B. Hi-Hats auf den Zwischenschlaegen lauter sind als die Kicks (das Raster rastet sonst
+    um einen halben Beat daneben ein).
+    """
+    if band != "auto":
+        return _estimate_band(path, lo, hi, seconds, band)
+    a = _estimate_band(path, lo, hi, seconds, "all")
+    try:
+        b = _estimate_band(path, lo, hi, seconds, "bass")
+        flux, times = bass_flux(path, seconds)
+        on = pick_onsets(flux, times, 1.0)
+    except SystemExit:
+        return a
+    ra, rb = _grid_hit_rate(on, a["bpm"], a["downbeat_offset"]), _grid_hit_rate(on, b["bpm"], b["downbeat_offset"])
+    use_bass = rb > ra + 0.05             # Bass nur, wenn er klar besser sitzt
+    best = dict(b if use_bass else a)
+    best["grid_hit_rate"] = round(rb if use_bass else ra, 2)
+    best["grid_hit_rate_other"] = round(ra if use_bass else rb, 2)
+    return best
+
+
+def _estimate_band(path, lo, hi, seconds, band):
+    """BPM + Beat-Versatz (Sekunden bis zum ersten Beat) per Spektralfluss + Kamm-Suche fuer ein Band."""
+    sr, hop = 22050, 512
+    win = 2048 if band == "bass" else 1024
+    x = _decode_mono(path, sr, seconds)
+    if len(x) < win * 8:
+        raise SystemExit("Audio zu kurz fuer BPM-Schaetzung.")
+    flux = _spectral_flux(x, sr, hop, win, 20.0, 160.0) if band == "bass" else _spectral_flux(x, sr, hop, win)
     flux = np.maximum(0, flux - np.convolve(flux, np.ones(43) / 43, "same"))
     best = (-1.0, 0.0, 0.0)
     for bpm in np.arange(lo, hi, 0.25):
@@ -241,16 +300,89 @@ def estimate_bpm(path, lo=80.0, hi=160.0, seconds=90):
             sc = flux[pos].mean()
             if sc > best[0]:
                 best = (sc, float(bpm), float(ph))
-    _, bpm, ph = best
+    _, bpm, ph0 = best                    # ganzzahlige Phase: Basis fuer die Takt-Bestimmung (Beat-Staerken)
     p = 60.0 / bpm * sr / hop
-    pos = np.rint(ph + np.arange(int((len(flux) - ph) / p)) * p).astype(int)
+    pos = np.rint(ph0 + np.arange(int((len(flux) - ph0) / p)) * p).astype(int)
     st = flux[pos[pos < len(flux)]]
     bar, down = _find_bar(st)
+    # Feine Phase NUR fuer die Zeitangabe: Stufe 1 Frame = 23 ms waere zu grob (lineare Interpolation, 1/8 Frame)
+    fx = np.arange(len(flux), dtype=float)
+    ks = np.arange(0, int((len(flux) - p) / p))
+    ph = max((float(np.interp(q + ks * p, fx, flux).mean()), q)
+             for q in np.arange(ph0 - 1.0, ph0 + 1.001, 0.125) if q >= 0)[1]
     beat = 60.0 / bpm
     # Fluss-Index i = Uebergang Frame i -> i+1; Zeitpunkt = Fenstermitte von Frame i+1
-    off = (ph + 1) * hop / sr + (win / 2) / sr
+    # Bassband: langes Fenster (93 ms) -> Fluss-Peak liegt spaeter im Fenster; gemessen konstant -26 ms ohne Korrektur
+    off = (ph + 1) * hop / sr + ((0.78 if band == "bass" else 0.5) * win) / sr
     return {"bpm": round(bpm, 2), "offset": round(off, 3), "beats_per_bar": bar,
-            "downbeat_offset": round(off + down * beat, 3), "bar_seconds": round(bar * beat, 3)}
+            "downbeat_offset": round(off + down * beat, 3), "bar_seconds": round(bar * beat, 3), "band": band}
+
+
+# ------------------------------------------------------------------------- Bass-Hits (Kick)
+
+ONSET_FRAC = 0.86   # Lage des Fluss-Peaks im Analysefenster (Bruchteil der Fensterlaenge)
+
+def bass_flux(path, seconds=None):
+    """Spektralfluss des Bassbereichs mit feiner Zeitaufloesung. Rueckgabe: (flux, zeiten in s).
+
+    Wird einmal berechnet; pick_onsets() waehlt daraus je nach Empfindlichkeit die Hits (schnell, live).
+    """
+    sr, hop, win = 22050, 256, 2048
+    x = _decode_mono(path, sr, seconds)
+    if len(x) < win * 4:
+        raise SystemExit("Audio zu kurz fuer die Bass-Erkennung.")
+    flux = _spectral_flux(x, sr, hop, win, 20.0, 160.0)
+    flux = np.maximum(0, flux - np.convolve(flux, np.ones(int(0.5 * sr / hop)) / int(0.5 * sr / hop), "same"))
+    # Der Fluss-Peak liegt dort, wo ein Anschlag am rechten Fensterrand auftaucht (~0,86 Fensterlaengen nach dem
+    # Frame-Anfang), nicht in der Fenstermitte. Gemessen an synthetischen Kicks: konstant, Streuung ~3 ms.
+    times = (np.arange(len(flux)) + 1) * hop / sr + ONSET_FRAC * win / sr
+    return flux.astype(np.float32), times
+
+
+def pick_onsets(flux, times, sens=1.0, min_gap=0.12):
+    """Bass-Hits (Sekunden) aus dem Bass-Fluss. sens>1 = mehr Hits, sens<1 = nur die kraeftigsten."""
+    if len(flux) < 5 or float(flux.max()) <= 0:
+        return []
+    thr = float(flux.mean() + (1.6 / max(sens, 0.1)) * flux.std())
+    cand = [i for i in range(2, len(flux) - 2)
+            if flux[i] > thr and flux[i] >= flux[i - 1] and flux[i] >= flux[i - 2]
+            and flux[i] > flux[i + 1] and flux[i] >= flux[i + 2]]
+    cand.sort(key=lambda i: -flux[i])
+    chosen = []
+    for i in cand:
+        if all(abs(times[i] - times[j]) >= min_gap for j in chosen):
+            chosen.append(i)
+    return [round(float(times[i]), 4) for i in sorted(chosen)]
+
+
+class BassClock:
+    """Zeitachse in Bass-Hits statt in Beats: u(t) = Index des letzten Hits + Anteil bis zum naechsten.
+
+    Statt `t * bpm / 60` an den ClipPlan uebergeben -> die Treffer des Clips landen auf den Bass-Hits
+    des Liedes, auch wenn diese nicht gleichmaessig liegen.
+    """
+
+    def __init__(self, onsets):
+        self.T = np.asarray(sorted(onsets), dtype=float)
+        if len(self.T) < 2:
+            raise ValueError("mindestens 2 Bass-Hits noetig")
+
+    def u(self, t):
+        T = self.T
+        i = int(np.searchsorted(T, t, side="right")) - 1
+        if i < 0:                         # vor dem ersten Hit: mit dem ersten Abstand zurueck extrapolieren
+            return (t - T[0]) / (T[1] - T[0])
+        if i >= len(T) - 1:               # nach dem letzten Hit: mit dem letzten Abstand fortsetzen
+            return (len(T) - 1) + (t - T[-1]) / (T[-1] - T[-2])
+        return i + (t - T[i]) / (T[i + 1] - T[i])
+
+    def t(self, u):
+        T, n = self.T, len(self.T)
+        if u < 0:
+            return float(T[0] + u * (T[1] - T[0]))
+        if u > n - 1:
+            return float(T[-1] + (u - (n - 1)) * (T[-1] - T[-2]))
+        return float(np.interp(u, np.arange(n), T))
 
 
 def _find_bar(st):
@@ -352,7 +484,9 @@ def _target(src_w, src_h, max_width, aspect="orig", fit="cover"):
 def render(path, out, bpm, beats_per_loop=None, total_beats=None, anchor=None, fps=None,
            max_width=640, audio=None, audio_offset=0.0, snap=True, analysis=None,
            aspect="orig", fit="cover", pingpong=False, fade=0.0, reverse=False, shift=0.0,
-           progress=None):
+           progress=None, clock=None):
+    """clock: optional BassClock - dann liegen die Treffer auf den Bass-Hits statt auf dem BPM-Raster
+    (`bpm` bestimmt dann nur die Laenge ohne Lied)."""
     ana = analysis or analyze(path)
     L, s = ana["loop"]["length"], ana["loop"]["start"]
     bpl = beats_per_loop or ana["suggested_beats_per_loop"]
@@ -390,7 +524,7 @@ def render(path, out, bpm, beats_per_loop=None, total_beats=None, anchor=None, f
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, **_NOWIN)
     try:
         for k in range(n_out):
-            blob = blobs[plan.frame_at((k / fps) * bpm / 60.0)]
+            blob = blobs[plan.frame_at(clock.u(k / fps) if clock else (k / fps) * bpm / 60.0)]
             if progress and k % 15 == 0:
                 progress(k, n_out)
             if fade:  # Ein-/Ausblenden nur an den Raendern rechnen
@@ -416,6 +550,55 @@ def render(path, out, bpm, beats_per_loop=None, total_beats=None, anchor=None, f
     return {"out": out, "bpm": bpm, "beats_per_loop": bpl, "total_beats": total_beats,
             "hit_beats": plan.hit_beats(),
             "aspect": aspect, "pingpong": bool(pingpong), "fade": fade, "frames": n_out, "fps": fps, "duration": round(n_out / fps, 3), "size": [w, h]}
+
+
+SUGGEST_MODES = {"balanced": "Ausgewogen", "bar": "Takt", "hits": "Treffer", "tempo": "Tempo"}
+_WEIGHTS = {"balanced": (1.0, 1.0, 0.25), "bar": (0.3, 0.3, 3.0), "hits": (0.3, 3.0, 0.0), "tempo": (3.0, 0.0, 0.0)}
+
+
+def fit_info(ana, bpm, bar, c, mode="balanced"):
+    """Bewertung von `c` Beats pro Loop fuer einen Clip (auch fuer frei gewaehlte Werte).
+
+      natural   so viele Beats dauert der Loop von sich aus (Loopdauer x BPM)
+      speed     Tempo-Faktor, mit dem der Clip laeuft (1.0 = natuerlich; 0.7 = deutlich langsamer)
+      hits_ok   die erkannten Treffer landen auf Beats (nur relevant bei gleichmaessig verteilten Treffern)
+      bar_ok    der Loop passt in den Takt (Teiler oder Vielfaches der Taktlaenge)
+      bars_cycle  nach wie vielen Takten der Loop wieder auf der '1' beginnt
+    """
+    if mode not in _WEIGHTS:
+        raise ValueError("Unbekannter Modus: %s" % mode)
+    w_speed, w_hits, w_bar = _WEIGHTS[mode]
+    nat = max(ana["loop"]["seconds"] * bpm / 60.0, 1e-6)
+    k = len(ana["hits"])
+    even = k >= 2 and ana["suggested_beats_per_loop"] == k          # gleichmaessig verteilte Treffer
+    speed = nat / c
+    if even:
+        hits_pen = 0.0 if c == k else (0.15 * math.log2(c // k) if c % k == 0 and c // k in (2, 4) else 1.0)
+    else:
+        hits_pen = 0.0
+    bar_ok = bar % c == 0 or c % bar == 0
+    cost = w_speed * abs(math.log2(speed)) + w_hits * hits_pen + w_bar * (0.0 if bar_ok else 1.0)
+    return {"bpl": c, "natural": round(nat, 2), "speed": round(speed, 2), "hits_ok": hits_pen < 0.5,
+            "hits_relevant": even, "bar_ok": bar_ok, "bars_cycle": (c * bar // math.gcd(c, bar)) // bar,
+            "cost": round(cost, 3)}
+
+
+def suggest_bpl(ana, bpm, bar=4, mode="balanced", limit=6):
+    """Rangliste sinnvoller Werte fuer 'Beats pro Loop' (bei Bass-Bezug: Bass-Hits pro Loop).
+
+    Bewertet je Kandidat Tempo (|log2 speed|), Treffer-Ausrichtung und Takt-Passung (siehe fit_info);
+    `mode` waehlt die Gewichtung: balanced / bar / hits / tempo.
+    """
+    if mode not in _WEIGHTS:
+        raise ValueError("Unbekannter Modus: %s" % mode)
+    k = len(ana["hits"])
+    even = k >= 2 and ana["suggested_beats_per_loop"] == k
+    cands = {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, bar, 2 * bar, max(1, bar // 2)}
+    if even:
+        cands |= {c for c in (k, 2 * k, 4 * k) if c <= 32}
+    out = [fit_info(ana, bpm, bar, c, mode) for c in sorted(x for x in cands if 1 <= x <= 32)]
+    out.sort(key=lambda d: (d["cost"], d["bpl"]))
+    return out[:limit]
 
 
 def fit_bpl(bpl, bar):

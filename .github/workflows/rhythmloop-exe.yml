@@ -50,20 +50,21 @@ jobs:
         working-directory: .
         timeout-minutes: 10
         run: |
-          $p = Start-Process -FilePath "dist\RhythmLoop.exe" -ArgumentList "--selftest","selftest.txt" -Wait -PassThru
+          $p = Start-Process -FilePath "dist\RhythmLoop\RhythmLoop.exe" -ArgumentList "--selftest","selftest.txt" -Wait -PassThru
           if (Test-Path selftest.txt) { Get-Content selftest.txt } else { Write-Host "keine Ausgabedatei" }
           if ($p.ExitCode -ne 0) { throw "Selbsttest fehlgeschlagen (Exit $($p.ExitCode))" }
           if (-not (Select-String -Path selftest.txt -Pattern "SELFTEST OK" -Quiet)) { throw "kein OK im Selbsttest" }
 
       - name: ZIP + Pruefsumme
         run: |
-          mkdir pkg && cp dist/RhythmLoop.exe pkg/
+          mkdir pkg && cp -r dist/RhythmLoop pkg/RhythmLoop
           cat > pkg/LIESMICH.txt <<'TXT'
           RhythmLoop - Braindance-Editor fuer Rhythmus-Videos
 
-          Start: RhythmLoop.exe doppelklicken. Es oeffnet sich ein eigenes Programmfenster (kein Browser).
+          Start: Ordner "RhythmLoop" oeffnen, RhythmLoop.exe doppelklicken (den Ordner nicht aufteilen).
+          Es oeffnet sich ein eigenes Programmfenster (kein Browser).
           Lied laden, Clips hinzufuegen, im Fenster einstellen - alles wirkt sofort in der Vorschau.
-          Erst "Exportieren" schreibt Dateien.
+          Erst "Exportieren" schreibt Dateien. "Speichern" legt ein Projekt (.rlp) zum spaeteren Weiterbearbeiten an.
 
           Windows meldet beim ersten Start evtl. "Unbekannter Herausgeber" (SmartScreen), weil die
           Datei nicht signiert ist: "Weitere Informationen" -> "Trotzdem ausfuehren".
@@ -74,7 +75,7 @@ jobs:
           TXT
           python -c "import shutil;shutil.make_archive('RhythmLoop-win64','zip','pkg')"
           sha256sum RhythmLoop-win64.zip | tee RhythmLoop-win64.zip.sha256
-          ls -la dist RhythmLoop-win64.zip
+          ls -la dist/RhythmLoop RhythmLoop-win64.zip
 
       - uses: actions/upload-artifact@v4
         with:
@@ -82,7 +83,6 @@ jobs:
           path: |
             RhythmLoop-win64.zip
             RhythmLoop-win64.zip.sha256
-            dist/RhythmLoop.exe
           if-no-files-found: error
 
       - name: Release (bei Tag oder manueller Tag-Eingabe)

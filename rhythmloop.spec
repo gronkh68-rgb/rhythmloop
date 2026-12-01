@@ -14,9 +14,13 @@ a = Analysis(
     excludes=["matplotlib", "scipy", "pandas", "PIL", "IPython", "pytest"],
 )
 pyz = PYZ(a.pure)
+# ORDNER-Build (onedir): nichts wird bei jedem Start entpackt -> schneller Start.
+# (Die Einzeldatei-Variante entpackt ~100 MB bei JEDEM Start nach %TEMP%, unter Windows mit Virenscan sehr langsam.)
 exe = EXE(
-    pyz, a.scripts, a.binaries, a.datas, [],
+    pyz, a.scripts, [],
+    exclude_binaries=True,
     name="RhythmLoop",
     console=False,  # Fenster-Programm ohne Konsole (Fehler: %TEMP%\\rhythmloop.log und Statusleiste)
     upx=False,      # UPX loest haeufiger Virenscanner-Fehlalarme aus
 )
+coll = COLLECT(exe, a.binaries, a.datas, name="RhythmLoop", upx=False)
