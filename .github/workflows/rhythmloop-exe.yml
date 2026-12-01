@@ -40,7 +40,7 @@ jobs:
         run: echo "RHYTHMLOOP_FFMPEG_SRC=$(python -c 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())')" >> "$GITHUB_ENV"
 
       - name: Unit-Tests
-        run: RHYTHMLOOP_FFMPEG="$RHYTHMLOOP_FFMPEG_SRC" python -m unittest -v test_rhythmloop
+        run: RHYTHMLOOP_FFMPEG="$RHYTHMLOOP_FFMPEG_SRC" python -m unittest discover -v -p "test_*.py"
 
       - name: EXE bauen
         run: pyinstaller --noconfirm --clean rhythmloop.spec

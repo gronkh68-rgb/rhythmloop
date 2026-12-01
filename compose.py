@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Schnitt-Engine: Segmente (Clips, Text) auf einer Zeitleiste -> Bild fuer jeden Zeitpunkt.
+
+Vorschau (Fenster) und Export benutzen dieselbe Funktion `Composer.render`; nur die Bildquelle (`provider`)
+unterscheidet sich (kleine Vorschau-Frames im Speicher, hochaufgeloeste Frames auf der Festplatte).
+
+Zeiteinheit der Segmente sind BEATS (Start, Laenge, Ein-/Ausblenden, Uebergangsdauer). Dadurch bleiben Schnitte
+auf dem Raster, auch wenn sich die BPM aendert. Sekunden = Beats * 60 / BPM.
+
+Modell:
+  Video-Spur   Clip-Segmente nacheinander. Schliesst ein Segment direkt an das vorige an, kann es einen
+               Uebergang haben (Ueberblenden, Wischen, ...). Der Uebergang liegt mittig auf dem Schnitt; weil die
+               Clips endlos loopen, hat das vordere Segment "ueber sein Ende hinaus" noch Bild, das hintere schon davor.
+  Text         Text-Segmente (eigene Segmente, duerfen sich ueberlagern) mit Ein-/Ausblend-Animation.
+"""
+import math
+import os
+import shutil
+import tempfile
+from dataclasses import dataclass, asdict, fields
+
+import numpy as np
+
+import rhythmloop as rl
+
+TRANSITIONS = {"none": "Hartschnitt", "fade": "Überblenden", "black": "Über Schwarz", "white": "Blitz (weiß)",
+               "wipe": "Wischen", "slide": "Schieben", "zoom": "Zoom"}
+TEXT_IN = {"none": "keine", "fade": "Einblenden", "rise": "Hochschieben", "type": "Schreibmaschine"}
+TEXT_OUT = {"none": "keine", "fade": "Ausblenden"}
+TEXT_POS = {"top": "Oben", "middle": "Mitte", "bottom": "Unten"}
+TEXT_FONT = {"bold": "Fett", "regular": "Normal", "mono": "Monospace", "impact": "Impact"}
+FITS = {"cover": "Füllen (zuschneiden)", "contain": "Einpassen (Balken)"}
+CANVAS_ASPECTS = {"16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1), "4:5": (4, 5)}
+RESOLUTIONS = {"480p": 480, "720p": 720, "1080p": 1080, "1440p": 1440}   # kurze Bildseite, wie bei YouTube ("1080p" = 1920x1080)
+
+
+def canvas_size(aspect, base):
+    """Bildgroesse fuer ein Seitenverhaeltnis und eine Aufloesung (kurze Seite). 16:9 @ 1080 -> 1920x1080."""
+    a, b = CANVAS_ASPECTS[aspect]
+    r = a / b
+    w, h = (int(round(base * r)), base) if r >= 1 else (base, int(round(base / r)))
+    return w - w % 2, h - h % 2
+
+
+# ----------------------------------------------------------------------------------------------- Segmente
+@dataclass
+class Seg:
+    kind: str = "clip"              # "clip" | "text"
+    start: float = 0.0              # Beats
+    length: float = 8.0             # Beats
+    clip: int = -1                  # Index in der Clip-Bibliothek (nur kind == "clip")
+    fit: str = "cover"              # cover | contain
+    fade_in: float = 0.0            # Beats, aus Schwarz
+    fade_out: float = 0.0           # Beats, nach Schwarz
+    trans: str = "none"             # Uebergang zum direkt davor anschliessenden Segment
+    trans_beats: float = 1.0
+    restart: bool = True            # Loop beginnt am Segmentanfang (Treffer auf Beat 1 des Segments)
+    text: str = ""
+    size: float = 8.0               # Texthoehe in % der Bildhoehe
+    color: str = "#ffffff"
+    box: bool = False               # dunkle Box hinter dem Text
+    pos: str = "bottom"             # top | middle | bottom
+    font: str = "bold"
+    anim_in: str = "fade"
+    anim_out: str = "fade"
+    anim_beats: float = 0.5
+
+    @property
+    def end(self):
+        return self.start + self.length
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d):
+        """Tolerant: unbekannte Felder werden ignoriert, ungueltige Werte durch Standardwerte ersetzt."""
+        out, dflt = cls(), cls()
+        if not isinstance(d, dict):
+            return out
+        num = lambda v, lo, hi, df: min(hi, max(lo, float(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) else df  # noqa: E731
+        for f in fields(cls):
+            if f.name not in d:
+                continue
+            v, df = d[f.name], getattr(dflt, f.name)
+            if f.name == "kind":
+                v = v if v in ("clip", "text") else df
+            elif f.name == "fit":
+                v = v if v in FITS else df
+            elif f.name == "trans":
+                v = v if v in TRANSITIONS else df
+            elif f.name == "pos":
+                v = v if v in TEXT_POS else df
+            elif f.name == "font":
+                v = v if v in TEXT_FONT else df
+            elif f.name == "anim_in":
+                v = v if v in TEXT_IN else df
+            elif f.name == "anim_out":
+                v = v if v in TEXT_OUT else df
+            elif f.name in ("start",):
+                v = num(v, 0.0, 100000.0, df)
+            elif f.name in ("length",):
+                v = num(v, 0.125, 100000.0, df)
+            elif f.name in ("fade_in", "fade_out", "trans_beats", "anim_beats"):
+                v = num(v, 0.0, 64.0, df)
+            elif f.name == "size":
+                v = num(v, 1.0, 50.0, df)
+            elif f.name == "clip":
+                v = int(v) if isinstance(v, int) and not isinstance(v, bool) else df
+            elif f.name in ("restart", "box"):
+                v = bool(v)
+            elif f.name == "color":
+                v = v if isinstance(v, str) and len(v) == 7 and v.startswith("#") else df
+            elif f.name == "text":
+                v = str(v)[:500]
+            setattr(out, f.name, v)
+        return out
+
+
+# ----------------------------------------------------------------------------------------------- Bildhelfer
+def resize_nn(img, w, h):
+    ys = (np.arange(h) * img.shape[0] / h).astype(int)
+    xs = (np.arange(w) * img.shape[1] / w).astype(int)
+    return img[ys][:, xs]
+
+
+def fit_frame(img, W, H, fit="cover"):
+    """Frame auf W x H bringen: cover = mittig zuschneiden, contain = mit schwarzen Balken (nearest, schnell)."""
+    sh, sw = img.shape[:2]
+    if (sw, sh) == (W, H):
+        return img
+    if fit == "contain":
+        sc = min(W / sw, H / sh)
+        w, h = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
+        out = np.zeros((H, W, 3), np.uint8)
+        y0, x0 = (H - h) // 2, (W - w) // 2
+        out[y0:y0 + h, x0:x0 + w] = resize_nn(img, w, h)
+        return out
+    sc = max(W / sw, H / sh)
+    cw, ch = W / sc, H / sc                                   # sichtbarer Ausschnitt in Quellpixeln
+    x0, y0 = (sw - cw) / 2, (sh - ch) / 2
+    ys = np.clip((y0 + (np.arange(H) + 0.5) * ch / H).astype(int), 0, sh - 1)
+    xs = np.clip((x0 + (np.arange(W) + 0.5) * cw / W).astype(int), 0, sw - 1)
+    return img[ys][:, xs]
+
+
+def _mix(a, b, p):
+    if p <= 0.0:
+        return a
+    if p >= 1.0:
+        return b
+    return (a.astype(np.float32) * (1.0 - p) + b.astype(np.float32) * p + 0.5).astype(np.uint8)   # gerundet, nicht abgeschnitten
+
+
+def blend(kind, a, b, p):
+    """Uebergang von Bild a nach Bild b; p = 0 -> a, p = 1 -> b."""
+    p = min(1.0, max(0.0, p))
+    H, W = a.shape[:2]
+    if kind == "none":
+        return b if p >= 0.5 else a
+    if kind == "fade":
+        return _mix(a, b, p)
+    if kind in ("black", "white"):
+        solid = np.full_like(a, 0 if kind == "black" else 255)
+        return _mix(a, solid, p * 2.0) if p < 0.5 else _mix(solid, b, p * 2.0 - 1.0)
+    if kind == "wipe":                                         # b wird von links nach rechts aufgezogen
+        out = a.copy()
+        w = int(round(p * W))
+        out[:, :w] = b[:, :w]
+        return out
+    if kind == "slide":                                        # a schiebt nach links raus, b kommt von rechts
+        off = int(round(p * W))
+        out = np.empty_like(a)
+        out[:, :W - off] = a[:, off:]
+        out[:, W - off:] = b[:, :off]
+        return out
+    if kind == "zoom":                                         # a wird groesser und blendet in b
+        f = 1.0 + 0.6 * p
+        cw, ch = W / f, H / f
+        ys = np.clip(((H - ch) / 2 + (np.arange(H) + 0.5) * ch / H).astype(int), 0, H - 1)
+        xs = np.clip(((W - cw) / 2 + (np.arange(W) + 0.5) * cw / W).astype(int), 0, W - 1)
+        return _mix(a[ys][:, xs], b, p)
+    raise ValueError("Unbekannter Uebergang: %s" % kind)
+
+
+# ----------------------------------------------------------------------------------------------- Text
+_FONT_FILES = {
+    "bold": ["segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Arial Bold.ttf"],
+    "regular": ["segoeui.ttf", "arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Arial.ttf"],
+    "mono": ["consola.ttf", "cour.ttf", "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "Courier New.ttf"],
+    "impact": ["impact.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf"],
+}
+_FONT_DIRS = [os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts"), "/usr/share/fonts/truetype/dejavu",
+              "/usr/share/fonts/truetype/liberation", "/usr/share/fonts/TTF", "/usr/share/fonts/dejavu",
+              "/Library/Fonts", "/System/Library/Fonts/Supplemental"]
+_font_cache = {}
+
+
+def load_font(style, px):
+    from PIL import ImageFont
+    key = (style, int(px))
+    if key in _font_cache:
+        return _font_cache[key]
+    font = None
+    for name in _FONT_FILES.get(style, _FONT_FILES["bold"]):
+        for d in _FONT_DIRS:
+            p = os.path.join(d, name)
+            if os.path.exists(p):
+                try:
+                    font = ImageFont.truetype(p, int(px))
+                    break
+                except OSError:
+                    pass
+        if font:
+            break
+    if font is None:
+        try:
+            font = ImageFont.load_default(int(px))     # Pillow >= 10.1: skalierbare Standardschrift
+        except TypeError:
+            font = ImageFont.load_default()
+    _font_cache[key] = font
+    return font
+
+
+def _rgb(color):
+    try:
+        return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+    except (ValueError, TypeError, IndexError):
+        return (255, 255, 255)
+
+
+def render_text_layer(text, px, color, box, style):
+    """Text als RGBA-Bild (h, w, 4). Ohne Box mit dunkler Kontur, damit er auf jedem Bild lesbar bleibt."""
+    from PIL import Image, ImageDraw
+    font = load_font(style, px)
+    text = text if text.strip() else " "
+    spacing = int(px * 0.2)
+    stroke = 0 if box else max(1, int(px / 14))
+    dummy = ImageDraw.Draw(Image.new("L", (1, 1)))
+    bb = dummy.multiline_textbbox((0, 0), text, font=font, align="center", spacing=spacing, stroke_width=stroke)
+    pad = int(px * 0.45) if box else int(px * 0.15) + stroke
+    w, h = int(math.ceil(bb[2] - bb[0])) + 2 * pad, int(math.ceil(bb[3] - bb[1])) + 2 * pad   # bbox kann gebrochen sein (mehrzeilig)
+    img = Image.new("RGBA", (max(1, w), max(1, h)), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    if box:
+        d.rectangle([0, 0, w - 1, h - 1], fill=(0, 0, 0, 170))
+    d.multiline_text((pad - bb[0], pad - bb[1]), text, font=font, fill=_rgb(color) + (255,), align="center",
+                     spacing=spacing, stroke_width=stroke, stroke_fill=(0, 0, 0, 255))
+    return np.asarray(img)
+
+
+def overlay(frame, layer, x, y, alpha=1.0):
+    """RGBA-Ebene mit zusaetzlicher Gesamt-Transparenz `alpha` auf den Frame legen (an den Raendern abgeschnitten)."""
+    H, W = frame.shape[:2]
+    lh, lw = layer.shape[:2]
+    x0, y0, x1, y1 = max(0, x), max(0, y), min(W, x + lw), min(H, y + lh)
+    if x1 <= x0 or y1 <= y0 or alpha <= 0:
+        return frame
+    sub = layer[y0 - y:y1 - y, x0 - x:x1 - x]
+    a = (sub[..., 3:4].astype(np.float32) / 255.0) * min(1.0, alpha)
+    region = frame[y0:y1, x0:x1].astype(np.float32)
+    frame = frame.copy()
+    frame[y0:y1, x0:x1] = (region * (1.0 - a) + sub[..., :3].astype(np.float32) * a + 0.5).astype(np.uint8)
+    return frame
+
+
+# ----------------------------------------------------------------------------------------------- Position
+def clip_position(t, t0, spb, restart, clock=None):
+    """Position u fuer ClipPlan.frame_at: Beats (Raster) bzw. Bass-Hits (BassClock).
+
+    restart: der Loop beginnt am Segmentanfang (t0), sonst haengt er am globalen Raster.
+    """
+    if clock is not None:
+        return clock.u(t) - (clock.u(t0) if restart else 0.0)
+    return (t - (t0 if restart else 0.0)) / spb
+
+
+# ----------------------------------------------------------------------------------------------- Composer
+class Composer:
+    """Bild des Projekts zu jedem Zeitpunkt.
+
+    provider.frame(seg, t, t0) -> (H, W, 3) uint8: Bild des Clips von `seg` zur Zeit t (Sekunden), t0 = Segmentstart
+    in Sekunden; schon auf die Bildgroesse (W, H) gebracht (Anpassung `seg.fit` beruecksichtigt).
+    """
+
+    def __init__(self, segs, bpm, size, provider, fade=0.0):
+        self.spb = 60.0 / bpm
+        self.W, self.H = size
+        self.provider = provider
+        self.fade = float(fade)                 # Ein-/Ausblenden des ganzen Videos in Sekunden
+        self.vsegs = sorted((s for s in segs if s.kind == "clip" and s.length > 0 and s.clip >= 0), key=lambda s: s.start)
+        self.tsegs = [s for s in segs if s.kind == "text" and s.text.strip() and s.length > 0]
+        self._text_cache = {}
+        # Uebergaenge: nur zwischen direkt anschliessenden Segmenten
+        self.trans = []
+        for a, b in zip(self.vsegs, self.vsegs[1:]):
+            if b.trans != "none" and b.trans_beats > 0 and abs(b.start - a.end) < 1e-6:
+                half = min(b.trans_beats, a.length, b.length) / 2.0
+                self.trans.append((b.start - half, b.start + half, a, b))
+
+    def end_beats(self):
+        return max([s.end for s in self.vsegs] + [s.end for s in self.tsegs] + [0.0])
+
+    def duration(self):
+        return self.end_beats() * self.spb
+
+    def black(self):
+        return np.zeros((self.H, self.W, 3), np.uint8)
+
+    def _seg_frame(self, seg, t, b):
+        img = self.provider.frame(seg, t, seg.start * self.spb)
+        f = 1.0
+        if seg.fade_in > 0 and seg.start <= b < seg.start + seg.fade_in:
+            f = min(f, (b - seg.start) / seg.fade_in)
+        if seg.fade_out > 0 and seg.end - seg.fade_out <= b < seg.end:
+            f = min(f, (seg.end - b) / seg.fade_out)
+        return img if f >= 1.0 else _mix(self.black(), img, max(0.0, f))
+
+    def _video(self, t, b):
+        for w0, w1, a, bb in self.trans:
+            if w0 <= b < w1:
+                return blend(bb.trans, self._seg_frame(a, t, b), self._seg_frame(bb, t, b), (b - w0) / (w1 - w0))
+        cur = None
+        for s in self.vsegs:                    # bei Ueberlappung gewinnt das spaeter beginnende Segment
+            if s.start <= b < s.end:
+                cur = s
+        return self.black() if cur is None else self._seg_frame(cur, t, b)
+
+    def _text(self, frame, s, t, b):
+        px = max(8, int(round(s.size / 100.0 * self.H)))
+        text, alpha, dy = s.text, 1.0, 0
+        ab = max(s.anim_beats, 1e-6)
+        pin = min(1.0, (b - s.start) / ab) if s.anim_in != "none" else 1.0
+        pout = min(1.0, (s.end - b) / ab) if s.anim_out == "fade" else 1.0
+        if s.anim_in == "type":
+            text = s.text[:max(1, int(math.ceil(len(s.text) * pin)))] if pin < 1.0 else s.text
+        elif s.anim_in in ("fade", "rise"):
+            alpha = pin
+        alpha = max(0.0, min(alpha, pout))
+        key = (text, px, s.color, s.box, s.font)
+        layer = self._text_cache.get(key)
+        if layer is None:
+            if len(self._text_cache) > 256:
+                self._text_cache.clear()
+            layer = self._text_cache[key] = render_text_layer(text, px, s.color, s.box, s.font)
+        lh, lw = layer.shape[:2]
+        margin = int(0.06 * self.H)
+        y = {"top": margin, "middle": (self.H - lh) // 2, "bottom": self.H - margin - lh}.get(s.pos, margin)
+        if s.anim_in == "rise":
+            y += int((1.0 - pin) * lh * 0.6)
+        return overlay(frame, layer, (self.W - lw) // 2, y + dy, alpha)
+
+    def render(self, t):
+        """Bild bei Zeit t (Sekunden), (H, W, 3) uint8."""
+        b = t / self.spb
+        frame = self._video(t, b)
+        for s in self.tsegs:
+            if s.start <= b < s.end:
+                frame = self._text(frame, s, t, b)
+        if self.fade > 0:
+            total = self.duration()
+            f = min(1.0, t / self.fade, max(0.0, (total - t) / self.fade))
+            if f < 1.0:
+                frame = _mix(self.black(), frame, max(0.0, f))
+        return frame
+
+
+# ----------------------------------------------------------------------------------------------- Export
+class ExportProvider:
+    """Clip-Bilder in Exportaufloesung von der Festplatte (np.memmap) - kein RAM-Limit bei 1080p und mehr."""
+
+    def __init__(self, clips, size, spb, clocks, tmpdir):
+        self.clips, self.size, self.spb, self.clocks, self.tmp = clips, size, spb, clocks or {}, tmpdir
+        self._mm = {}
+
+    def _frames(self, ci, fit):
+        key = (ci, fit)
+        if key not in self._mm:
+            c = self.clips[ci]
+            a = c.ana
+            s, L = a["loop"]["start"], a["loop"]["length"]
+            W, H = self.size
+            self._mm[key] = rl.read_frames_memmap(c.path, a["fps"], W, H, self.tmp, rl.scale_filter(W, H, fit),
+                                                  max_frames=s + L, start=s, count=L)
+        return self._mm[key]
+
+    def frame(self, seg, t, t0):
+        c = self.clips[seg.clip]
+        fr = self._frames(seg.clip, seg.fit)
+        u = clip_position(t, t0, self.spb, seg.restart, self.clocks.get(seg.clip))
+        return np.asarray(fr[min(c.plan.frame_at(u), len(fr) - 1)])
+
+
+def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.0, clocks=None, fade=0.0,
+                   until_song=False, progress=None):
+    """Gesamtes Projekt als EIN Video (MP4 oder GIF) schreiben.
+
+    clips: Objekte mit .path, .ana, .plan (ClipPlan); clocks: {clip_index: BassClock} fuer Bass-Bezug.
+    Dauer: Ende des letzten Segments (until_song: mindestens bis zum Liedende).
+    Rueckgabe: Infos zum Ergebnis.
+    """
+    spb = 60.0 / bpm
+    with tempfile.TemporaryDirectory(prefix="rl_export_") as tmp:
+        comp = Composer(segs, bpm, size, ExportProvider(clips, size, spb, clocks, tmp), fade)
+        dur = comp.duration()
+        if until_song and audio:
+            dur = max(dur, rl.audio_duration(audio) - audio_offset)
+        if dur <= 0:
+            raise SystemExit("Die Zeitleiste ist leer - zuerst Segmente anlegen.")
+        n_out = max(1, int(round(dur * fps)))
+
+        def gen():
+            for k in range(n_out):
+                yield np.ascontiguousarray(comp.render(k / fps)).tobytes()
+        rl.encode_frames(gen(), n_out, size[0], size[1], fps, out, audio, audio_offset, fade, progress)
+    return {"out": out, "size": list(size), "fps": fps, "duration": round(n_out / fps, 3), "frames": n_out}

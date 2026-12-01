@@ -9,9 +9,10 @@ if not ffmpeg_src or not os.path.exists(ffmpeg_src):
 
 a = Analysis(
     ["app.py"],
+    hiddenimports=["compose"],
     pathex=["."],
     datas=[(ffmpeg_src, ".")],
-    excludes=["matplotlib", "scipy", "pandas", "PIL", "IPython", "pytest"],
+    excludes=["matplotlib", "scipy", "pandas", "IPython", "pytest"],   # Pillow bleibt: Textrendering (compose.py)
 )
 pyz = PYZ(a.pure)
 # ORDNER-Build (onedir): nichts wird bei jedem Start entpackt -> schneller Start.

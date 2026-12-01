@@ -119,6 +119,31 @@ def read_frames(path, fps, w, h, gray=False, max_frames=None, vf_scale=None):
     return a.reshape(n, h, w) if gray else a.reshape(n, h, w, 3)
 
 
+def read_frames_memmap(path, fps, w, h, tmpdir, vf_scale=None, max_frames=None, start=0, count=None):
+    """Wie read_frames, aber auf die Festplatte statt in den Speicher (grosse Aufloesungen, z. B. 1080p-Export).
+
+    Gibt ein schreibgeschuetztes np.memmap (n, h, w, 3) zurueck; die Datei liegt in `tmpdir` und wird vom
+    Aufrufer mit dem Ordner entfernt.
+    """
+    vf = "fps=%s," % fps + (vf_scale or "scale=%d:%d:flags=area" % (w, h))
+    raw_path = os.path.join(tmpdir, "f%d.raw" % abs(hash((path, w, h, vf, max_frames, start))))
+    cmd = [_ffmpeg(), "-v", "error", "-y", "-i", path, "-an", "-vf", vf]
+    if max_frames:
+        cmd += ["-frames:v", str(int(max_frames))]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", raw_path]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL, **_NOWIN)
+    except FileNotFoundError:
+        raise SystemExit("ffmpeg nicht gefunden - bitte installieren.")
+    except subprocess.CalledProcessError as e:
+        raise SystemExit("ffmpeg fehlgeschlagen:\n%s" % e.stderr.decode("utf-8", "replace")[-800:])
+    n = os.path.getsize(raw_path) // (w * h * 3)
+    if n == 0:
+        raise SystemExit("Keine Frames lesbar in %s" % path)
+    mm = np.memmap(raw_path, dtype=np.uint8, mode="r", shape=(n, h, w, 3))
+    return mm[start:start + count] if count else mm[start:]
+
+
 # ------------------------------------------------------------------------ Analyse
 
 def _mad(a, b):
@@ -461,6 +486,13 @@ class ClipPlan:
 ASPECTS = {"orig": None, "16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1), "4:5": (4, 5)}
 
 
+def scale_filter(w, h, fit="cover"):
+    """ffmpeg-Filter: Quelle auf genau w x h bringen. cover = mittig zuschneiden, contain = mit schwarzen Balken."""
+    if fit == "contain":
+        return "scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black" % (w, h, w, h)
+    return "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d" % (w, h, w, h)
+
+
 def _target(src_w, src_h, max_width, aspect="orig", fit="cover"):
     """Ausgabegroesse + ffmpeg-Skalierungsfilter. cover = mittig zuschneiden, contain = mit schwarzen Balken einpassen."""
     if aspect not in ASPECTS:
@@ -474,11 +506,49 @@ def _target(src_w, src_h, max_width, aspect="orig", fit="cover"):
     w = max_width - max_width % 2
     h = int(round(w * b / a))
     h -= h % 2
-    if fit == "contain":
-        vf = ("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black" % (w, h, w, h))
+    return w, h, scale_filter(w, h, fit)
+
+
+def encode_frames(frames, n_out, w, h, fps, out, audio=None, audio_offset=0.0, audio_fade=0.0, progress=None):
+    """Roh-Frames (rgb24-Bytes, ein Eintrag pro Bild) zu MP4/GIF kodieren, optional mit Lied ab `audio_offset`.
+
+    audio_fade: Ein-/Ausblenden des Tons in Sekunden (das Bild blendet der Aufrufer selbst aus).
+    """
+    is_gif = out.lower().endswith(".gif")
+    dur = n_out / fps
+    cmd = [_ffmpeg(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", "%dx%d" % (w, h), "-r", str(fps), "-i", "-"]
+    if audio and not is_gif:
+        cmd += ["-ss", "%.3f" % audio_offset, "-i", audio, "-map", "0:v", "-map", "1:a",
+                "-c:a", "aac", "-b:a", "192k", "-t", "%.3f" % dur]
+        if audio_fade:
+            cmd += ["-af", "afade=t=in:st=0:d=%.3f,afade=t=out:st=%.3f:d=%.3f" % (audio_fade, max(0.0, dur - audio_fade), audio_fade)]
+    if is_gif:
+        cmd += ["-vf", "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse", "-loop", "0"]
     else:
-        vf = "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d" % (w, h, w, h)
-    return w, h, vf
+        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-movflags", "+faststart"]
+    cmd.append(out)
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, **_NOWIN)
+    try:
+        for k, blob in enumerate(frames):
+            if progress and k % 15 == 0:
+                progress(k, n_out)
+            p.stdin.write(blob)
+        p.stdin.close()
+        err = p.stderr.read().decode("utf-8", "replace")
+        code = p.wait()
+        p.stderr.close()
+        if code != 0:
+            raise SystemExit("ffmpeg-Fehler:\n" + err[-800:])
+    except BrokenPipeError:
+        err = p.stderr.read().decode("utf-8", "replace")
+        p.stderr.close()
+        raise SystemExit("ffmpeg-Fehler:\n" + err[-800:])
+    except BaseException:  # Abbruch/Fehler im Fortschritts-Callback oder in der Bilderzeugung: ffmpeg nicht haengen lassen
+        p.kill()
+        p.wait()
+        p.stderr.close()
+        raise
 
 
 def render(path, out, bpm, beats_per_loop=None, total_beats=None, anchor=None, fps=None,
@@ -508,45 +578,17 @@ def render(path, out, bpm, beats_per_loop=None, total_beats=None, anchor=None, f
         total_beats = int(math.ceil(total_beats / bpl) * bpl)
     n_out = int(round(total_beats * 60.0 / bpm * fps))
 
-    cmd = [_ffmpeg(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", "%dx%d" % (w, h), "-r", str(fps), "-i", "-"]
     dur = n_out / fps
-    if audio and not is_gif:
-        cmd += ["-ss", "%.3f" % audio_offset, "-i", audio, "-map", "0:v", "-map", "1:a",
-                "-c:a", "aac", "-b:a", "192k", "-t", "%.3f" % dur]
-        if fade:
-            cmd += ["-af", "afade=t=in:st=0:d=%.3f,afade=t=out:st=%.3f:d=%.3f" % (fade, max(0.0, dur - fade), fade)]
-    if is_gif:
-        cmd += ["-vf", "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse", "-loop", "0"]
-    else:
-        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-movflags", "+faststart"]
-    cmd.append(out)
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, **_NOWIN)
-    try:
+
+    def gen():
         for k in range(n_out):
             blob = blobs[plan.frame_at(clock.u(k / fps) if clock else (k / fps) * bpm / 60.0)]
-            if progress and k % 15 == 0:
-                progress(k, n_out)
             if fade:  # Ein-/Ausblenden nur an den Raendern rechnen
                 f = min(1.0, (k / fps) / fade, (dur - k / fps) / fade)
                 if f < 1.0:
                     blob = (np.frombuffer(blob, np.uint8) * max(f, 0.0)).astype(np.uint8).tobytes()
-            p.stdin.write(blob)
-        p.stdin.close()
-        err = p.stderr.read().decode("utf-8", "replace")
-        code = p.wait()
-        p.stderr.close()
-        if code != 0:
-            raise SystemExit("ffmpeg-Fehler:\n" + err[-800:])
-    except BrokenPipeError:
-        err = p.stderr.read().decode("utf-8", "replace")
-        p.stderr.close()
-        raise SystemExit("ffmpeg-Fehler:\n" + err[-800:])
-    except BaseException:  # z. B. Abbruch/Fehler im Fortschritts-Callback: ffmpeg nicht haengen lassen
-        p.kill()
-        p.wait()
-        p.stderr.close()
-        raise
+            yield blob
+    encode_frames(gen(), n_out, w, h, fps, out, audio, audio_offset, fade, progress)
     return {"out": out, "bpm": bpm, "beats_per_loop": bpl, "total_beats": total_beats,
             "hit_beats": plan.hit_beats(),
             "aspect": aspect, "pingpong": bool(pingpong), "fade": fade, "frames": n_out, "fps": fps, "duration": round(n_out / fps, 3), "size": [w, h]}
