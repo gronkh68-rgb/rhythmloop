@@ -22,7 +22,10 @@ from tkinter import font as tkfont
 
 import numpy as np
 
+import autocut as ac
 import compose as cp
+import dnd
+import effects as fxm
 import rhythmloop as rl
 
 # ----------------------------------------------------------------- Designsystem "DEUKRO Cyber"
@@ -44,10 +47,18 @@ POS_BY_LABEL = {v: k for k, v in cp.TEXT_POS.items()}
 FONT_BY_LABEL = {v: k for k, v in cp.TEXT_FONT.items()}
 AIN_BY_LABEL = {v: k for k, v in cp.TEXT_IN.items()}
 AOUT_BY_LABEL = {v: k for k, v in cp.TEXT_OUT.items()}
+FX_BY_LABEL = {v: k for k, v in fxm.EFFECTS.items()}
+TRIG_BY_LABEL = {v: k for k, v in fxm.TRIGGERS.items()}
+COLOR_LABELS = {"cyan": "Cyan", "gelb": "Gelb", "magenta": "Magenta", "rot": "Rot", "gruen": "Grün", "weiss": "Weiß"}
+COLOR_BY_LABEL = {v: k for k, v in COLOR_LABELS.items()}
+BLEND_BY_LABEL = {v: k for k, v in cp.BLENDS.items()}
+TRACK_LABELS = ["Spur 1 (Hintergrund)", "Spur 2", "Spur 3", "Spur 4 (ganz oben)"]
+TRACK_BY_LABEL = {v: i for i, v in enumerate(TRACK_LABELS)}
 SEG_DEFAULT_BEATS = 8.0
 
 
 PROJECT_EXT = ".rlp"
+AUTOSAVE_S = 30.0          # Sekunden zwischen automatischen Sicherungen (nur bei Aenderungen)
 PROJECT_VERSION = 2
 
 
@@ -364,6 +375,14 @@ class App:
         self.o_snap, self.o_pp, self.o_rev = tk.BooleanVar(value=True), tk.BooleanVar(value=False), tk.BooleanVar(value=False)
 
         self.segs, self.sel_seg, self._drag = [], None, None   # Zeitleiste: Segmente (Clips + Text), Auswahl, Ziehen
+        self.sel_objs = []                  # Mehrfachauswahl (Seg-Objekte); sel_seg = Hauptauswahl (Index)
+        self.n_tracks, self.active_track = 1, 0       # sichtbare Videospuren (1..4), Spur fuer neue Clips
+        self.loop_a, self.loop_b = None, None         # Schleifenbereich A-B in Beats
+        self.loop_var = tk.BooleanVar(value=False)
+        self.bassmag_var = tk.BooleanVar(value=False)  # Schnitte rasten auch an Bass-Hits ein (optional)
+        self._band, self._loopdrag, self._pvdrag = None, None, None
+        self._onset_cache = None
+        self._autosave_t = time.time()
         self._text_cache, self.prog, self.pv_size = {}, None, (640, 360)
         self._pv_key, self._pv_t, self.s_lock, self._was_playing = None, 0.0, False, False
         self.provider = PreviewProvider(self)
@@ -376,6 +395,11 @@ class App:
         self.s_size, self.s_abeats = nv(8.0), nv(0.5)
         self.s_pos, self.s_font = sv(cp.TEXT_POS["bottom"]), sv(cp.TEXT_FONT["bold"])
         self.s_ain, self.s_aout = sv(cp.TEXT_IN["fade"]), sv(cp.TEXT_OUT["fade"])
+        self.s_track, self.s_blend = sv(TRACK_LABELS[0]), sv(cp.BLENDS["normal"])
+        self.s_opac, self.s_scale, self.s_px, self.s_py = nv(100.0), nv(100.0), nv(50.0), nv(50.0)
+        self.fx_type, self.fx_trig, self.fx_color = sv(fxm.EFFECTS["zoom"]), sv(fxm.TRIGGERS["beat"]), sv(COLOR_LABELS["cyan"])
+        self.fx_amount, self.fx_pack, self.fx_lock = nv(60.0), sv(next(iter(fxm.PACKS))), False
+        self.m_pack, self.m_trans = sv(next(iter(fxm.PACKS))), sv(cp.TRANSITIONS["fade"])
         self._build()
         self.bpm_var.trace_add("write", lambda *a: self._on_bpm())
         self.aspect_var.trace_add("write", lambda *a: self._on_canvas())
@@ -388,6 +412,10 @@ class App:
         self._saved_snap = self._snapshot()
         self._committed = self._capture()
         self._bind_keys()
+        try:
+            self.drop = dnd.DropTarget(root, self._on_drop)         # Dateien ins Fenster ziehen (Windows)
+        except Exception:                                           # noqa: BLE001 - nie am Start scheitern
+            self.drop = None
         root.after(30, self._poll)
         root.after(16, self._tick)
         last = self._settings.get("last_project")
@@ -562,7 +590,9 @@ class App:
         self.pv = tk.Canvas(mid, bg=C["bg"], highlightthickness=1, highlightbackground=C["line"])
         self.pv.grid(row=0, column=0, sticky="nsew")
         self.pv.bind("<Configure>", lambda e: self._layout_tiles())
-        self.pv.bind("<Button-1>", self._pv_click)
+        self.pv.bind("<Button-1>", self._pv_press)
+        self.pv.bind("<B1-Motion>", self._pv_drag)
+        self.pv.bind("<ButtonRelease-1>", self._pv_release)
 
         tr = tk.Frame(mid, bg=C["bg"])
         tr.grid(row=1, column=0, sticky="ew", pady=(8, 4))
@@ -586,8 +616,23 @@ class App:
         self._btn(tr2, "Aneinanderreihen", self.pack_video, w=140, bg=C["bg"]).pack(side="left", padx=(6, 0))
         tk.Label(tr2, text="Ansicht", fg=C["dim"], bg=C["bg"], font=self.f_small).pack(side="left", padx=(18, 4))
         self._combo(tr2, self.view_var, ["Programm", "Clips"], width=9, on_select=self._on_view).pack(side="left")
+        tr3 = tk.Frame(mid, bg=C["bg"])                              # dritte Zeile: Spuren, Auto-Schnitt, Schleife
+        tr3.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        self._btn(tr3, "+ Spur", lambda: self.add_track(1), w=70, bg=C["bg"]).pack(side="left")
+        self._btn(tr3, "- Spur", lambda: self.add_track(-1), w=70, bg=C["bg"]).pack(side="left", padx=(6, 0))
+        self._btn(tr3, "Auto-Schnitt ...", self.autocut_dialog, w=130, bg=C["bg"]).pack(side="left", padx=(6, 0))
+        tk.Label(tr3, text="Schleife", fg=C["dim"], bg=C["bg"], font=self.f_small).pack(side="left", padx=(16, 4))
+        self._btn(tr3, "A", self.set_loop_a, w=30, bg=C["bg"]).pack(side="left")
+        self._btn(tr3, "B", self.set_loop_b, w=30, bg=C["bg"]).pack(side="left", padx=(4, 0))
+        tk.Checkbutton(tr3, text="an", variable=self.loop_var, command=self._on_loop, bg=C["bg"], fg=C["text"], selectcolor=C["field"],
+                       activebackground=C["bg"], activeforeground=C["cyan"], font=self.f_small, highlightthickness=0,
+                       bd=0).pack(side="left", padx=(6, 0))
+        self._btn(tr3, "A-B = Auswahl", self.loop_from_selection, w=116, bg=C["bg"]).pack(side="left", padx=(2, 0))
+        tk.Checkbutton(tr3, text="Bass-Magnet", variable=self.bassmag_var, bg=C["bg"], fg=C["text"], selectcolor=C["field"],
+                       activebackground=C["bg"], activeforeground=C["cyan"], font=self.f_small, highlightthickness=0,
+                       bd=0).pack(side="left", padx=10)
         tlf = tk.Frame(mid, bg=C["raised"], highlightthickness=1, highlightbackground=C["line"])
-        tlf.grid(row=3, column=0, sticky="ew")
+        tlf.grid(row=4, column=0, sticky="ew")
         tlf.columnconfigure(0, weight=1)
         self.tl = tk.Canvas(tlf, height=230, bg=C["field"], highlightthickness=0, cursor="sb_h_double_arrow")
         self.tl.grid(row=0, column=0, sticky="ew")
@@ -603,8 +648,9 @@ class App:
         self.tl.bind("<Button-5>", lambda e: self._tl_zoom(e.x, 1.25))
         self.tl.bind("<Shift-MouseWheel>", self._tl_wheel_pan)
         tk.Label(mid, text="Segment ziehen = verschieben/umsortieren, Kanten = Länge  ·  Klick leer = scrubben  ·  "
-                           "Leertaste Play  ·  S teilen  ·  Entf löschen (Umschalt: Lücke schließen)  ·  Strg+Z",
-                 fg=C["dim"], bg=C["bg"], font=self.f_small, anchor="w").grid(row=4, column=0, sticky="ew", pady=(4, 0))
+                           "Leertaste Play  ·  S teilen  ·  Entf löschen (Umschalt: Lücke schließen)  ·  Strg+Z  ·  "
+                           "Strg+Klick/Rahmen = mehrere  ·  Umschalt+Ziehen = Schleife A-B  ·  I/O/L",
+                 fg=C["dim"], bg=C["bg"], font=self.f_small, anchor="w").grid(row=5, column=0, sticky="ew", pady=(4, 0))
 
         # ---- rechts: Optionen
         right_sf = ScrollFrame(r, 330, C["bg"])
@@ -691,9 +737,13 @@ class App:
         r.bind("<Home>", guard(lambda: self.seek(0)))
         r.bind("<Delete>", guard(self.delete_seg))
         r.bind("<Shift-Delete>", guard(lambda: self.delete_seg(ripple=True)))
+        r.bind("<i>", guard(self.set_loop_a))
+        r.bind("<o>", guard(self.set_loop_b))
+        r.bind("<l>", guard(self.toggle_loop))
         r.bind("<s>", guard(self.split_seg))
         r.bind("<S>", guard(self.split_seg))
         r.bind("<Control-d>", lambda e: (self.duplicate_seg(), "break")[1])
+        r.bind("<Control-a>", lambda e: (None if isinstance(e.widget, (tk.Entry, tk.Spinbox, ttk.Combobox, tk.Text)) else (self.select_all(), "break")[1]))
         r.bind("<Control-z>", lambda e: (self.undo(), "break")[1])
         r.bind("<Control-y>", lambda e: (self.redo(), "break")[1])
         r.bind("<Control-Z>", lambda e: (self.redo(), "break")[1])          # Strg+Umschalt+Z
@@ -710,6 +760,7 @@ class App:
         if not self._confirm_discard():
             return
         self.audio.stop()
+        self.clear_autosave()                       # normales Beenden: keine Wiederherstellung noetig
         self.root.destroy()
 
     # ---------------------------------------------------------------- Zustand
@@ -794,7 +845,8 @@ class App:
                 known = len(self.clips) - 1
             else:
                 self.set_status("%s ist schon in der Clip-Liste - als weiteres Segment in die Zeitleiste gelegt." % self.clips[known].name)
-            self.segs.append(cp.Seg(kind="clip", clip=known, start=self._video_end(), length=SEG_DEFAULT_BEATS))
+            self.segs.append(cp.Seg(kind="clip", clip=known, start=self._video_end(), length=SEG_DEFAULT_BEATS,
+                                    track=self.active_track))
         self._refresh_list()
         if self.sel is None and self.clips:
             self.select(0)
@@ -1196,8 +1248,29 @@ class App:
     def _clip_segs(self):
         return [(i, s) for i, s in enumerate(self.segs) if s.kind == "clip"]
 
-    def _video_end(self):
-        return max([s.end for _, s in self._clip_segs()], default=0.0)
+    def _video_end(self, track=None):
+        """Ende der Clips einer Spur (ohne Angabe: der aktiven Spur) in Beats."""
+        tr = self.active_track if track is None else track
+        return max([s.end for _, s in self._clip_segs() if s.track == tr], default=0.0)
+
+    def track_count(self):
+        used = max([s.track for _, s in self._clip_segs()], default=0) + 1
+        return max(1, min(cp.TRACKS, max(self.n_tracks, used)))
+
+    def _onsets_beats(self):
+        """Bass-Hits des Liedes in Beats (Ausloeser 'Bass-Hit' der Effekte, Magnet)."""
+        ts, _ = self.bass_times_tl()
+        key = (id(ts), len(ts), round(self.bpm, 3))
+        if self._onset_cache is None or self._onset_cache[0] != key:
+            spb = 60.0 / self.bpm
+            self._onset_cache = (key, [t / spb for t in ts])
+        return self._onset_cache[1]
+
+    def _in_sel(self, seg):
+        return any(seg is o for o in self.sel_objs)
+
+    def sel_indices(self):
+        return [i for i, s in enumerate(self.segs) if self._in_sel(s)]
 
     def play_end(self):
         """Ende der Wiedergabe: letztes Segment (ohne Segmente: Liedende)."""
@@ -1208,7 +1281,8 @@ class App:
         """Clip aus der Bibliothek als Segment hinten an die Video-Spur haengen (oder an `start`)."""
         if not 0 <= ci < len(self.clips):
             return
-        self.segs.append(cp.Seg(kind="clip", clip=ci, start=self._video_end() if start is None else start, length=length))
+        self.segs.append(cp.Seg(kind="clip", clip=ci, start=self._video_end() if start is None else start, length=length,
+                                track=self.active_track))
         self._refresh_list()                                        # Nutzungszaehler (xN) in der Clip-Liste
         self.select_seg(len(self.segs) - 1)
 
@@ -1225,24 +1299,101 @@ class App:
         self.s_text.focus_set()
         self.s_text.tag_add("sel", "1.0", "end-1c")
 
-    def select_seg(self, i):
-        self.sel_seg = i if i is not None and 0 <= i < len(self.segs) else None
+    def select_seg(self, i, toggle=False):
+        """Segment waehlen. toggle=True (Strg+Klick): zur Mehrfachauswahl hinzufuegen bzw. daraus entfernen."""
+        i = i if i is not None and 0 <= i < len(self.segs) else None
+        if toggle and i is not None:
+            seg = self.segs[i]
+            if self._in_sel(seg):
+                self.sel_objs = [o for o in self.sel_objs if o is not seg]
+                last = self.sel_objs[-1] if self.sel_objs else None
+                i = next((k for k, s in enumerate(self.segs) if s is last), None)
+            else:
+                self.sel_objs.append(seg)
+        else:
+            self.sel_objs = [self.segs[i]] if i is not None else []
+        self.sel_seg = i
         seg = self.segs[self.sel_seg] if self.sel_seg is not None else None
         if seg is not None and seg.kind == "clip" and 0 <= seg.clip < len(self.clips) and self.sel != seg.clip:
             self.select(seg.clip)           # Rhythmus-Optionen des zugehoerigen Clips anzeigen
         self._load_seg_ui()
         self._redraw_tl()
 
+    def add_track(self, d):
+        """Sichtbare Videospuren um d aendern (1..4). Spuren mit Clips bleiben immer sichtbar."""
+        used = max([sg.track for _, sg in self._clip_segs()], default=0) + 1
+        new = max(used, min(cp.TRACKS, self.n_tracks + d)) if d > 0 else max(used, 1, self.n_tracks + d)
+        if d < 0 and self.n_tracks + d < used:
+            self.set_status("Die oberste Spur enthält noch Clips - zuerst verschieben oder löschen.", warn=True)
+        self.n_tracks = new
+        self.active_track = min(self.active_track, self.track_count() - 1)
+        if d > 0:
+            self.active_track = self.track_count() - 1
+        self._redraw_tl()
+
+    def _snap_beat(self, b):
+        step = self._grid_step() * self.bpm / 60.0
+        return round(b / step) * step if self.magnet_var.get() and step > 0 else b
+
+    def set_loop_a(self):
+        a = max(0.0, self._snap_beat(self.pos * self.bpm / 60.0))
+        self.loop_a = a
+        if self.loop_b is None or self.loop_b <= a + 0.25:
+            self.loop_b = a + float(self.bar)
+        self.loop_var.set(True)
+        self._redraw_tl()
+
+    def set_loop_b(self):
+        b = self._snap_beat(self.pos * self.bpm / 60.0)
+        self.loop_b = b
+        if self.loop_a is None or self.loop_a >= b - 0.25:
+            self.loop_a = max(0.0, b - float(self.bar))
+        self.loop_var.set(True)
+        self._redraw_tl()
+
+    def loop_from_selection(self):
+        sel = [sg for sg in self.segs if self._in_sel(sg)]
+        if not sel:
+            self.set_status("Zuerst Segment(e) wählen.", warn=True)
+            return
+        self.loop_a, self.loop_b = min(sg.start for sg in sel), max(sg.end for sg in sel)
+        self.loop_var.set(True)
+        self._redraw_tl()
+
+    def toggle_loop(self):
+        self.loop_var.set(not self.loop_var.get())
+        self._on_loop()
+
+    def _on_loop(self):
+        if self.loop_var.get() and (self.loop_a is None or self.loop_b is None or self.loop_b <= self.loop_a):
+            self.loop_var.set(False)
+            self.set_status("Erst den Bereich festlegen: Umschalt+Ziehen in der Zeitleiste, oder A/B-Tasten (I/O).", warn=True)
+        self._redraw_tl()
+
+    def select_all(self):
+        self.sel_objs = list(self.segs)
+        self.sel_seg = len(self.segs) - 1 if self.segs else None
+        self._load_seg_ui()
+        self._redraw_tl()
+
     def delete_seg(self, ripple=False):
-        """Segment loeschen. ripple=True: die folgenden Clip-Segmente rutschen nach vorn (Luecke wird geschlossen)."""
+        """Segment(e) loeschen. ripple=True: die folgenden Clip-Segmente der Spur rutschen nach vorn (nur bei einem Segment)."""
         i = self.sel_seg
         if i is None or i >= len(self.segs):
+            return
+        multi = [s for s in self.segs if self._in_sel(s)]
+        if len(multi) > 1:
+            self.segs = [s for s in self.segs if not self._in_sel(s)]
+            self._refresh_list()
+            self.select_seg(None)
+            self._refresh_preview(force=True)
+            self.set_status("%d Segmente gelöscht." % len(multi))
             return
         gone = self.segs[i]
         del self.segs[i]
         if ripple and gone.kind == "clip":
             for sg in self.segs:
-                if sg.kind == "clip" and sg.start >= gone.end - 1e-9:
+                if sg.kind == "clip" and sg.track == gone.track and sg.start >= gone.end - 1e-9:
                     sg.start = max(0.0, sg.start - gone.length)
         self._refresh_list()
         self.select_seg(None)
@@ -1274,9 +1425,25 @@ class App:
         i = self.sel_seg
         if i is None:
             return
+        multi = [s for s in self.segs if self._in_sel(s)]
+        if len(multi) > 1:                                          # Gruppe direkt hinter sich selbst kopieren
+            lo, hi = min(s.start for s in multi), max(s.end for s in multi)
+            copies = []
+            for s in multi:
+                n = cp.Seg.from_dict(s.to_dict())
+                n.start = s.start + (hi - lo)
+                copies.append(n)
+            self.segs.extend(copies)
+            self._refresh_list()
+            self.sel_objs, self.sel_seg = list(copies), len(self.segs) - 1
+            self._load_seg_ui()
+            self._redraw_tl()
+            self._refresh_preview(force=True)
+            self.set_status("%d Segmente dupliziert." % len(copies))
+            return
         seg = self.segs[i]
         new = cp.Seg.from_dict(seg.to_dict())
-        new.start = self._video_end() if seg.kind == "clip" else seg.end
+        new.start = self._video_end(seg.track) if seg.kind == "clip" else seg.end
         new.trans = "none"
         self.segs.append(new)
         self._refresh_list()
@@ -1285,13 +1452,14 @@ class App:
 
     def pack_video(self):
         """Aneinanderreihen: Luecken in der Video-Spur schliessen (Reihenfolge bleibt)."""
-        order = sorted((s for _, s in self._clip_segs()), key=lambda s: s.start)
-        if not order:
-            return
-        t = order[0].start
-        for s in order:
-            s.start = t
-            t += s.length
+        for tr in range(cp.TRACKS):
+            order = sorted((s for _, s in self._clip_segs() if s.track == tr), key=lambda s: s.start)
+            if not order:
+                continue
+            t = order[0].start
+            for s in order:
+                s.start = t
+                t += s.length
         self._load_seg_ui()
         self._redraw_tl()
         self._refresh_preview(force=True)
@@ -1302,8 +1470,8 @@ class App:
         i = self.sel_seg
         if i is None or self.segs[i].kind != "clip":
             return
-        order = sorted((s for _, s in self._clip_segs()), key=lambda s: s.start)
         seg = self.segs[i]
+        order = sorted((s for _, s in self._clip_segs() if s.track == seg.track), key=lambda s: s.start)
         k = order.index(seg)
         if not 0 <= k + d < len(order):
             return
@@ -1323,7 +1491,7 @@ class App:
         self.lbl_seg = self._label(f, "", dim=False, wraplength=270)
         self.lbl_seg.pack(fill="x")
         body = self.seg_body = tk.Frame(f, bg=C["raised"])
-        g = tk.Frame(body, bg=C["raised"])
+        g = self.seg_grid = tk.Frame(body, bg=C["raised"])
         g.pack(fill="x", pady=(6, 0))
         self._label(g, "Start (Beats)").grid(row=0, column=0, sticky="w", pady=3)
         self._spin(g, self.s_start, 0, 100000, 0.25, width=8, cmd=self._apply_seg, fmt="%.2f").grid(row=0, column=1, padx=6)
@@ -1353,6 +1521,50 @@ class App:
         self.spin_vvol.grid(row=0, column=1, padx=6, sticky="w")
         self.lbl_vaud = self._label(cf, "", wraplength=270)
         self.lbl_vaud.pack(fill="x")
+        gtr = self.seg_track_f = tk.Frame(cf, bg=C["raised"])
+        gtr.pack(fill="x", pady=(6, 0))
+        self._label(gtr, "Videospur").grid(row=0, column=0, sticky="w", pady=3)
+        self._combo(gtr, self.s_track, TRACK_LABELS, width=18, on_select=self._apply_seg).grid(row=0, column=1, padx=6, sticky="w")
+        lay = self.seg_layer_f = tk.Frame(cf, bg=C["raised"])
+        self._label(lay, "Deckkraft %").grid(row=0, column=0, sticky="w", pady=3)
+        self._spin(lay, self.s_opac, 0, 100, 5, width=6, cmd=self._apply_seg, fmt="%.0f").grid(row=0, column=1, padx=6, sticky="w")
+        self._label(lay, "Mischmodus").grid(row=1, column=0, sticky="w", pady=3)
+        self._combo(lay, self.s_blend, list(BLEND_BY_LABEL), width=16, on_select=self._apply_seg).grid(row=1, column=1, padx=6, sticky="w")
+        self._label(lay, "Größe %").grid(row=2, column=0, sticky="w", pady=3)
+        self._spin(lay, self.s_scale, 10, 100, 5, width=6, cmd=self._apply_seg, fmt="%.0f").grid(row=2, column=1, padx=6, sticky="w")
+        self._label(lay, "Mitte X % / Y %").grid(row=3, column=0, sticky="w", pady=3)
+        xy = tk.Frame(lay, bg=C["raised"])
+        xy.grid(row=3, column=1, padx=6, sticky="w")
+        self._spin(xy, self.s_px, 0, 100, 5, width=5, cmd=self._apply_seg, fmt="%.0f").pack(side="left")
+        self._spin(xy, self.s_py, 0, 100, 5, width=5, cmd=self._apply_seg, fmt="%.0f").pack(side="left", padx=(4, 0))
+        self._label(lay, "Bild-in-Bild: Größe unter 100 % - im Programmfenster mit der Maus verschieben.", wraplength=270).grid(
+            row=4, column=0, columnspan=2, sticky="w")
+        self._label(cf, "BEAT-EFFEKTE", dim=False).pack(fill="x", pady=(10, 2))
+        self.lst_fx = tk.Listbox(cf, bg=C["field"], fg=C["text"], selectbackground=C["cyan"], selectforeground=C["on_accent"],
+                                 font=self.f_small, relief="flat", highlightthickness=1, highlightbackground=C["line2"],
+                                 activestyle="none", height=4, exportselection=False)
+        self.lst_fx.pack(fill="x")
+        self.lst_fx.bind("<<ListboxSelect>>", lambda e: self._on_fx_select())
+        gf = tk.Frame(cf, bg=C["raised"])
+        gf.pack(fill="x", pady=(4, 0))
+        self._label(gf, "Effekt").grid(row=0, column=0, sticky="w", pady=2)
+        self._combo(gf, self.fx_type, list(FX_BY_LABEL), width=16, on_select=self._fx_edit).grid(row=0, column=1, padx=6, sticky="w")
+        self._label(gf, "Stärke %").grid(row=1, column=0, sticky="w", pady=2)
+        self._spin(gf, self.fx_amount, 0, 100, 5, width=6, cmd=self._fx_edit, fmt="%.0f").grid(row=1, column=1, padx=6, sticky="w")
+        self._label(gf, "Auslöser").grid(row=2, column=0, sticky="w", pady=2)
+        self._combo(gf, self.fx_trig, list(TRIG_BY_LABEL), width=16, on_select=self._fx_edit).grid(row=2, column=1, padx=6, sticky="w")
+        self._label(gf, "Farbe").grid(row=3, column=0, sticky="w", pady=2)
+        self._combo(gf, self.fx_color, list(COLOR_BY_LABEL), width=16, on_select=self._fx_edit).grid(row=3, column=1, padx=6, sticky="w")
+        gb = tk.Frame(cf, bg=C["raised"])
+        gb.pack(fill="x", pady=(4, 0))
+        self._btn(gb, "+ Neu", self._fx_add, w=70, bg=C["raised"]).pack(side="left", padx=(0, 4))
+        self._btn(gb, "Entfernen", self._fx_remove, w=96, bg=C["raised"]).pack(side="left", padx=(0, 4))
+        self._btn(gb, "Alle weg", self._fx_clear, w=84, bg=C["raised"]).pack(side="left")
+        gp = tk.Frame(cf, bg=C["raised"])
+        gp.pack(fill="x", pady=(6, 0))
+        self._combo(gp, self.fx_pack, list(fxm.PACKS), width=14).pack(side="left")
+        self._btn(gp, "Paket setzen", lambda: self._fx_pack_apply(self.fx_pack.get(), False), w=110, bg=C["raised"]).pack(side="left", padx=(6, 0))
+        self._label(cf, "Auslöser: Dauerhaft · Jeder Beat · Jeder Takt · Bass-Hit (nach Lied-Analyse). Stärke × Puls = Wirkung.", wraplength=270).pack(fill="x", pady=(2, 0))
 
         tf = self.seg_text_f = tk.Frame(body, bg=C["raised"])
         self._label(tf, "Text").pack(fill="x")
@@ -1384,8 +1596,22 @@ class App:
         self._combo(gt, self.s_aout, list(AOUT_BY_LABEL), width=14, on_select=self._apply_seg).grid(row=5, column=1, padx=6, sticky="w")
         self._label(gt, "Animation (Beats)").grid(row=6, column=0, sticky="w", pady=3)
         self._spin(gt, self.s_abeats, 0.125, 16, 0.25, width=6, cmd=self._apply_seg, fmt="%.2f").grid(row=6, column=1, padx=6, sticky="w")
+        self._btn(gt, "Position zurücksetzen", self._text_pos_reset, w=170, bg=C["raised"]).grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.lbl_tpos = self._label(gt, "", wraplength=270)
+        self.lbl_tpos.grid(row=8, column=0, columnspan=2, sticky="w")
         self._check(tf, "Dunkle Box hinter dem Text", self.s_box, self._apply_seg).pack(fill="x", pady=(4, 0))
 
+        mf = self.seg_multi_f = tk.Frame(body, bg=C["raised"])
+        self._label(mf, "Gemeinsam ändern (Strg+Klick wählt mehrere, Strg+A alle, Strg+Rahmen ziehen):", wraplength=270).pack(fill="x", pady=(6, 2))
+        rm = tk.Frame(mf, bg=C["raised"])
+        rm.pack(fill="x", pady=(2, 0))
+        self._combo(rm, self.m_pack, list(fxm.PACKS), width=14).pack(side="left")
+        self._btn(rm, "Effekte setzen", lambda: self._fx_pack_apply(self.m_pack.get(), True), w=120, bg=C["raised"]).pack(side="left", padx=(6, 0))
+        rm2 = tk.Frame(mf, bg=C["raised"])
+        rm2.pack(fill="x", pady=(4, 0))
+        self._combo(rm2, self.m_trans, list(TRANS_BY_LABEL), width=14).pack(side="left")
+        self._btn(rm2, "Übergang setzen", self._multi_trans, w=130, bg=C["raised"]).pack(side="left", padx=(6, 0))
+        self._btn(mf, "Alle Effekte der Auswahl entfernen", lambda: self._fx_pack_apply(None, True), w=250, bg=C["raised"]).pack(anchor="w", pady=(4, 0))
         acts = self.seg_acts = tk.Frame(body, bg=C["raised"])
         r1 = tk.Frame(acts, bg=C["raised"])
         r1.pack(fill="x", pady=(8, 0))
@@ -1413,6 +1639,14 @@ class App:
             self.seg_clip_f.pack_forget()
             self.seg_text_f.pack_forget()
             self.seg_order.pack_forget()
+            self.seg_multi_f.pack_forget()
+            multi = [sg for sg in self.segs if self._in_sel(sg)]
+            if len(multi) > 1 and i is not None and i < len(self.segs):
+                self.seg_body.pack(fill="x")
+                self.seg_grid.pack_forget()
+                self.lbl_seg.configure(text="%d Segmente gewählt  (verschieben: Ziehen · Entf = alle löschen · Strg+D = duplizieren)" % len(multi))
+                self.seg_multi_f.pack(fill="x", before=self.seg_acts)
+                return
             if i is None or i >= len(self.segs):
                 self.seg_body.pack_forget()
                 self.lbl_seg.configure(text="Kein Segment gewählt. Ein Segment in der Zeitleiste anklicken - oder mit „Text +“ "
@@ -1420,6 +1654,8 @@ class App:
                 return
             seg = self.segs[i]
             self.seg_body.pack(fill="x")
+            self.seg_grid.pack_forget()
+            self.seg_grid.pack(fill="x", pady=(6, 0), before=self.seg_acts)
             self.s_start.set(round(seg.start, 3))
             self.s_len.set(round(seg.length, 3))
             if seg.kind == "clip":
@@ -1438,8 +1674,18 @@ class App:
                 self.chk_vaud.configure(state="normal" if has else "disabled")
                 self.spin_vvol.configure(state="normal" if has else "disabled")
                 self.lbl_vaud.configure(text="" if has else "Diese Quelle hat keinen Ton (GIFs haben nie Ton).")
+                self.s_track.set(TRACK_LABELS[seg.track])
+                self.s_opac.set(round(seg.opacity * 100))
+                self.s_blend.set(cp.BLENDS[seg.blend])
+                self.s_scale.set(round(seg.scale * 100))
+                self.s_px.set(round(seg.px * 100))
+                self.s_py.set(round(seg.py * 100))
+                self.seg_layer_f.pack_forget()
+                if seg.track > 0:
+                    self.seg_layer_f.pack(fill="x", after=self.seg_track_f)
                 self.seg_clip_f.pack(fill="x", before=self.seg_acts)
                 self.seg_order.pack(fill="x", pady=(4, 0))
+                self._refresh_fx_list()
             else:
                 self.lbl_seg.configure(text="Text-Segment")
                 self.s_text.delete("1.0", "end")
@@ -1452,6 +1698,8 @@ class App:
                 self.s_ain.set(cp.TEXT_IN[seg.anim_in])
                 self.s_aout.set(cp.TEXT_OUT[seg.anim_out])
                 self.s_abeats.set(seg.anim_beats)
+                self.lbl_tpos.configure(text="Text im Programmfenster mit der Maus verschieben." if seg.tx < 0 else
+                                        "Eigene Position: X %d %%, Y %d %%" % (round(seg.tx * 100), round(seg.ty * 100)))
                 self.seg_text_f.pack(fill="x", before=self.seg_acts)
         finally:
             self.s_lock = False
@@ -1462,6 +1710,7 @@ class App:
             return
         seg = self.segs[i]
         num = lambda v, lo, hi: min(hi, max(lo, float(v.get())))     # noqa: E731
+        reload_ui = False
         try:
             seg.start, seg.length = num(self.s_start, 0.0, 100000.0), num(self.s_len, 0.125, 100000.0)
             if seg.kind == "clip":
@@ -1473,6 +1722,15 @@ class App:
                 ana = self.clips[seg.clip].ana if 0 <= seg.clip < len(self.clips) else None
                 seg.audio = bool(self.s_audio.get()) and bool(ana and ana.get("has_audio"))
                 seg.volume = num(self.s_vol, 0.0, 200.0) / 100.0
+                tr = TRACK_BY_LABEL.get(self.s_track.get(), seg.track)
+                if tr != seg.track:
+                    seg.track = self.active_track = tr
+                    seg.start = self._free_start(tr, seg.start, seg.length, seg)
+                    reload_ui = True
+                seg.opacity = num(self.s_opac, 0.0, 100.0) / 100.0
+                seg.blend = BLEND_BY_LABEL.get(self.s_blend.get(), seg.blend)
+                seg.scale = num(self.s_scale, 10.0, 100.0) / 100.0
+                seg.px, seg.py = num(self.s_px, 0.0, 100.0) / 100.0, num(self.s_py, 0.0, 100.0) / 100.0
             else:
                 seg.text = self.s_text.get("1.0", "end-1c")[:500]
                 seg.size = num(self.s_size, 1.0, 50.0)
@@ -1487,8 +1745,130 @@ class App:
                 seg.anim_beats = num(self.s_abeats, 0.125, 16.0)
         except (tk.TclError, ValueError):
             return                                          # halb getippte Zahl: spaeter erneut
+        if reload_ui:
+            self._load_seg_ui()
         self._redraw_tl()
         self._refresh_preview(force=True)
+
+    # ---- Effekte, Mehrfachauswahl, Textposition
+    def _cur_clip_seg(self):
+        i = self.sel_seg
+        seg = self.segs[i] if i is not None and 0 <= i < len(self.segs) else None
+        return seg if seg is not None and seg.kind == "clip" else None
+
+    @staticmethod
+    def _fx_text(e):
+        return "%s · %s · %d %%" % (fxm.EFFECTS[e["type"]], fxm.TRIGGERS[e["trigger"]], round(e["amount"] * 100))
+
+    def _refresh_fx_list(self, select=None):
+        seg = self._cur_clip_seg()
+        self.lst_fx.delete(0, "end")
+        for e in (seg.fx if seg else []):
+            self.lst_fx.insert("end", self._fx_text(e))
+        if seg and seg.fx:
+            k = min(len(seg.fx) - 1, max(0, select if select is not None else 0))
+            self.lst_fx.selection_set(k)
+            self._on_fx_select()
+
+    def _fx_index(self):
+        sel = self.lst_fx.curselection()
+        return sel[0] if sel else None
+
+    def _on_fx_select(self):
+        seg, k = self._cur_clip_seg(), self._fx_index()
+        if seg is None or k is None or k >= len(seg.fx):
+            return
+        e = seg.fx[k]
+        self.fx_lock = True
+        try:
+            self.fx_type.set(fxm.EFFECTS[e["type"]])
+            self.fx_amount.set(round(e["amount"] * 100))
+            self.fx_trig.set(fxm.TRIGGERS[e["trigger"]])
+            self.fx_color.set(COLOR_LABELS[e["color"]])
+        finally:
+            self.fx_lock = False
+
+    def _fx_from_ui(self):
+        return fxm.make_fx(FX_BY_LABEL.get(self.fx_type.get(), "zoom"), min(1.0, max(0.0, float(self.fx_amount.get()) / 100.0)),
+                           TRIG_BY_LABEL.get(self.fx_trig.get(), "beat"), COLOR_BY_LABEL.get(self.fx_color.get(), "cyan"))
+
+    def _fx_changed(self, select=None):
+        self._refresh_fx_list(select)
+        self._redraw_tl()
+        self._refresh_preview(force=True)
+
+    def _fx_edit(self):
+        seg, k = self._cur_clip_seg(), self._fx_index()
+        if self.fx_lock or seg is None or k is None or k >= len(seg.fx):
+            return
+        try:
+            seg.fx[k] = self._fx_from_ui()
+        except (tk.TclError, ValueError):
+            return
+        self.lst_fx.delete(k)
+        self.lst_fx.insert(k, self._fx_text(seg.fx[k]))
+        self.lst_fx.selection_set(k)
+        self._redraw_tl()
+        self._refresh_preview(force=True)
+
+    def _fx_add(self):
+        seg = self._cur_clip_seg()
+        if seg is None:
+            self.set_status("Effekte gehören zu einem Clip-Segment - zuerst eines wählen.", warn=True)
+            return
+        if len(seg.fx) >= fxm.MAX_FX:
+            self.set_status("Höchstens %d Effekte pro Segment." % fxm.MAX_FX, warn=True)
+            return
+        try:
+            seg.fx.append(self._fx_from_ui())
+        except (tk.TclError, ValueError):
+            return
+        self._fx_changed(len(seg.fx) - 1)
+
+    def _fx_remove(self):
+        seg, k = self._cur_clip_seg(), self._fx_index()
+        if seg is None or k is None or k >= len(seg.fx):
+            return
+        del seg.fx[k]
+        self._fx_changed(k)
+
+    def _fx_clear(self):
+        seg = self._cur_clip_seg()
+        if seg is not None and seg.fx:
+            seg.fx = []
+            self._fx_changed()
+
+    def _fx_pack_apply(self, name, to_selection):
+        """Effekt-Paket (name; None = alle Effekte entfernen) auf das Segment bzw. die ganze Auswahl anwenden."""
+        if to_selection:
+            targets = [sg for sg in self.segs if self._in_sel(sg) and sg.kind == "clip"]
+        else:
+            seg = self._cur_clip_seg()
+            targets = [seg] if seg else []
+        if not targets:
+            self.set_status("Kein Clip-Segment gewählt.", warn=True)
+            return
+        for sg in targets:
+            sg.fx = fxm.pack_fx(name) if name else []
+        self._fx_changed()
+        self.set_status("%s auf %d Segment(e) angewendet." % ("Effekt-Paket „%s“" % name if name else "Effekte entfernt", len(targets)))
+
+    def _multi_trans(self):
+        kind = TRANS_BY_LABEL.get(self.m_trans.get(), "fade")
+        n = 0
+        for sg in self.segs:
+            if self._in_sel(sg) and sg.kind == "clip":
+                sg.trans, n = kind, n + 1
+        self._redraw_tl()
+        self._refresh_preview(force=True)
+        self.set_status("Übergang auf %d Segment(e) gesetzt (wirkt nur zwischen direkt aneinander liegenden Segmenten)." % n)
+
+    def _text_pos_reset(self):
+        i = self.sel_seg
+        if i is not None and self.segs[i].kind == "text":
+            self.segs[i].tx = self.segs[i].ty = -1.0
+            self._load_seg_ui()
+            self._refresh_preview(force=True)
 
     # ---------------------------------------------------------------- Vorschau: Programm (fertiges Bild) und Clips
     def _on_view(self):
@@ -1534,7 +1914,8 @@ class App:
         self._refresh_program(force=True)
 
     def _render_program(self, t, size=None):
-        comp = cp.Composer(self.segs, self.bpm, size or self.pv_size, self.provider, self._fade())
+        comp = cp.Composer(self.segs, self.bpm, size or self.pv_size, self.provider, self._fade(),
+                           onsets=self._onsets_beats(), bar_beats=self.bar)
         comp._text_cache = self._text_cache             # Text-Bitmaps ueber Frames hinweg behalten
         return comp.render(t)
 
@@ -1663,6 +2044,10 @@ class App:
             return
         if self.pos >= self.play_end() - 0.05:
             self.pos = 0.0
+        if self.loop_var.get() and self.loop_a is not None and self.loop_b is not None:
+            spb = 60.0 / self.bpm
+            if not self.loop_a * spb <= self.pos < self.loop_b * spb:
+                self.pos = self.loop_a * spb
         self.playing = True
         self.btn_play.set_text("Pause")
         self._start_audio()
@@ -1707,7 +2092,11 @@ class App:
     def _tick(self):
         if self.playing:
             self.pos = time.perf_counter() - self.clock0
-            if self.pos >= self.play_end():
+            if self.loop_var.get() and self.loop_a is not None and self.loop_b is not None and self.loop_b > self.loop_a \
+                    and self.pos >= self.loop_b * 60.0 / self.bpm:
+                self.pos = self.loop_a * 60.0 / self.bpm                    # Schleife: zurueck an den Anfang von A
+                self._start_audio()
+            elif self.pos >= self.play_end():
                 self.pos = 0.0
                 self._start_audio()
             self._follow()
@@ -1798,6 +2187,69 @@ class App:
             self.pv.itemconfigure(t["hud"], text=hud)
             self.pv.coords(t["img"], x + w / 2, y + 24 + (h - 28) / 2)
 
+    def _pv_origin(self):
+        """Obere linke Ecke des Programmbildes in Canvas-Koordinaten (oder None)."""
+        if not self.prog:
+            return None
+        cx, cy = self.pv.coords(self.prog["img"])[:2]
+        return cx - self.pv_size[0] / 2, cy - self.pv_size[1] / 2
+
+    def pv_hit(self, mx, my):
+        """Verschiebbares Objekt an Bildposition (mx, my): (Segment, 'text'|'pip', Rechteck) oder None."""
+        comp = cp.Composer(self.segs, self.bpm, self.pv_size, self.provider, 0.0)
+        comp._text_cache = self._text_cache
+        for sg, (x, y, w, h) in reversed(comp.text_rects(self.pos)):
+            if x <= mx <= x + w and y <= my <= y + h:
+                return sg, "text", (x, y, w, h)
+        b = self.pos * self.bpm / 60.0
+        W, H = self.pv_size
+        for sg in sorted((q for q in self.segs if q.kind == "clip" and q.track > 0 and q.scale < 0.999 and q.start <= b < q.end),
+                         key=lambda q: -q.track):
+            w, h = max(2, int(W * sg.scale)), max(2, int(H * sg.scale))
+            x, y = int(round(sg.px * W - w / 2)), int(round(sg.py * H - h / 2))
+            if x <= mx <= x + w and y <= my <= y + h:
+                return sg, "pip", (x, y, w, h)
+        return None
+
+    def _pv_press(self, e):
+        if self.view_var.get() != "Programm":
+            self._pv_click(e)
+            return
+        org = self._pv_origin()
+        self._pvdrag = None
+        if org is None:
+            return
+        mx, my = e.x - org[0], e.y - org[1]
+        hit = self.pv_hit(mx, my)
+        if hit is None:
+            return
+        sg, kind, (x, y, w, h) = hit
+        self.select_seg(next(i for i, q in enumerate(self.segs) if q is sg))
+        self._pvdrag = dict(seg=sg, kind=kind, dx=mx - (x + w / 2), dy=my - (y + h / 2), org=org)
+
+    def _pv_drag(self, e):
+        d = self._pvdrag
+        if not d:
+            return
+        W, H = self.pv_size
+        cx = min(1.0, max(0.0, (e.x - d["org"][0] - d["dx"]) / W))
+        cy = min(1.0, max(0.0, (e.y - d["org"][1] - d["dy"]) / H))
+        if abs(cx - 0.5) < 0.02:
+            cx = 0.5                                        # Magnet auf die Bildmitte
+        if abs(cy - 0.5) < 0.02:
+            cy = 0.5
+        sg = d["seg"]
+        if d["kind"] == "text":
+            sg.tx, sg.ty = cx, cy
+        else:
+            sg.px, sg.py = cx, cy
+        self._load_seg_ui()
+        self._refresh_program(force=True)
+        self._redraw_tl()
+
+    def _pv_release(self, e):
+        self._pvdrag = None
+
     def _pv_click(self, e):
         for i, t in self.tiles.items():
             x, y, w, h = t["rect"]
@@ -1829,7 +2281,7 @@ class App:
         v0, vd, _ = self._view()
         return (t - v0) / vd * W
 
-    TL_TOP, TL_SONG, TL_VID, TL_LANE = 22, 52, 50, 24
+    TL_TOP, TL_SONG, TL_VID, TL_LANE, TL_OV = 22, 52, 50, 24, 32
 
     def _text_lanes(self):
         """Text-Segmente auf Zeilen verteilen (ueberlappende untereinander): {Segment-Index: Zeile}."""
@@ -1855,6 +2307,14 @@ class App:
         spb, bar = 60.0 / self.bpm, self.bar
         X = lambda t: (t - v0) / vd * W
         top, song_h, vid_h, lane_h = self.TL_TOP, self.TL_SONG, self.TL_VID, self.TL_LANE
+        ov_h = self.TL_OV
+        n_tr = self.track_count()
+        lanes = self._text_lanes()
+        n_lanes = max(1, min(3, (max(lanes.values()) + 1) if lanes else 1))
+        need = top + song_h + 2 + (n_tr - 1) * ov_h + vid_h + 4 + n_lanes * lane_h + 8
+        if int(float(c.cget("height"))) != need:
+            c.configure(height=need)
+            H = need
         ppb = W * spb / vd
         dens = self.dens_var.get()
         # ---- Lied: Takt-Bloecke + Wellenform + Bass-Hits
@@ -1891,67 +2351,76 @@ class App:
                 c.create_line(x, 4 if down else 14, x, H, fill=C["accent"] if down else mix(C["accent"], C["field"], 0.8))
             if down and ppb * bar >= 34:
                 c.create_text(x + 3, 10, anchor="w", fill=C["accent"], font=self.f_small, text=str(b // bar + 1))
-        # ---- Video-Spur: Clip-Segmente
+        # ---- Video-Spuren (hoechste oben, V1 = Hintergrund unten): Clip-Segmente
         y_vid = top + song_h + 2
-        y_txt = y_vid + vid_h + 4
+        y_txt = y_vid + (n_tr - 1) * ov_h + vid_h + 4
         self._tl_items = []
-        c.create_rectangle(0, y_vid, W, y_vid + vid_h - 2, width=0, fill=C["field"])
         has_clip = False
-        for idx, seg in enumerate(self.segs):
-            if seg.kind != "clip":
-                continue
-            has_clip = True
-            x0, x1 = X(seg.start * spb), X(seg.end * spb)
-            if x1 < -5 or x0 > W + 5:
-                continue
-            sel = idx == self.sel_seg
-            clip = self.clips[seg.clip] if 0 <= seg.clip < len(self.clips) else None
-            yb = y_vid + vid_h - 2
-            c.create_rectangle(x0, y_vid, x1, yb, fill=mix(C["cyan"], C["field"], 0.72),
-                               outline=C["accent"] if sel else C["cyan"], width=2 if sel else 1)
-            if clip is not None and clip.ready:               # Loop-Grenzen und Treffer innerhalb des Segments
-                pl = clip.plan
-                U, T = self._axis(clip)
-                t0, t1 = seg.start * spb, seg.end * spb
-                ub = U(t0) if seg.restart else 0.0
-                avg = (x1 - x0) / max(U(t1) - U(t0), 1e-9) * pl.bpl
-                if avg >= 10:
-                    u_lo, u_hi = U(max(t0, v0)), U(min(t1, v0 + vd))
-                    for k in range(math.floor((u_lo - ub - pl.shift) / pl.bpl), math.ceil((u_hi - ub - pl.shift) / pl.bpl) + 1):
-                        tb = T(ub + k * pl.bpl + pl.shift)
-                        if t0 - 1e-9 <= tb <= t1 + 1e-9:
-                            c.create_line(X(tb), y_vid + 2, X(tb), yb - 2, fill=mix(C["cyan"], C["field"], 0.35))
-                        for hb in pl.hit_beats():
-                            th = T(ub + k * pl.bpl + hb + pl.shift)
-                            if t0 - 1e-9 <= th <= t1 + 1e-9:
-                                c.create_rectangle(X(th) - 3, yb - 12, X(th) + 3, yb - 6, outline="", fill=C["accent"])
-            for beats, left in ((seg.fade_in, True), (seg.fade_out, False)):      # Ein-/Ausblend-Rampen
-                if beats > 0:
-                    fw = min(X((seg.start + beats) * spb) - x0, x1 - x0)
-                    if left:
-                        c.create_polygon(x0, y_vid, x0 + fw, y_vid, x0, yb, fill=C["bg"], outline="")
-                    else:
-                        c.create_polygon(x1, y_vid, x1 - fw, y_vid, x1, yb, fill=C["bg"], outline="")
-            if seg.trans != "none" and seg.trans_beats > 0:                          # Uebergang auf dem Schnitt
-                prev = next((p for p in self.segs if p.kind == "clip" and p is not seg and abs(p.end - seg.start) < 1e-6), None)
-                if prev is not None:
-                    half = min(seg.trans_beats, prev.length, seg.length) / 2.0
-                    xa, xb = X((seg.start - half) * spb), X((seg.start + half) * spb)
-                    c.create_polygon(xa, y_vid, xb, yb, xb, y_vid, xa, yb, fill=mix(C["accent"], C["field"], 0.45),
-                                     outline=C["accent"])
-                    if xb - xa > 46:
-                        c.create_text((xa + xb) / 2, y_vid + vid_h / 2 - 1, text=cp.TRANSITIONS[seg.trans], fill=C["on_accent"],
-                                      font=self.f_small)
-            if x1 - x0 > 40:
-                label = "%02d %s" % (seg.clip + 1, clip.name if clip else "?")
-                c.create_text(x0 + 6, y_vid + 9, anchor="w", font=self.f_small, fill=C["accent"] if sel else C["text"], text=label)
-            self._tl_items.append((x0, y_vid, x1, yb, idx))
+        for tr in range(n_tr - 1, -1, -1):
+            hv = vid_h if tr == 0 else ov_h
+            yv = y_vid + (n_tr - 1 - tr) * ov_h
+            yb = yv + hv - 2
+            c.create_rectangle(0, yv, W, yb, width=1 if tr == self.active_track and n_tr > 1 else 0,
+                               outline=mix(C["accent"], C["field"], 0.5), fill=C["field"])
+            if n_tr > 1:
+                c.create_text(4, yv + hv - 9, anchor="w", font=self.f_small, fill=C["accent"] if tr == self.active_track else C["dim"],
+                              text="V%d" % (tr + 1))
+            for idx, seg in enumerate(self.segs):
+                if seg.kind != "clip" or seg.track != tr:
+                    continue
+                has_clip = True
+                clip = self.clips[seg.clip] if 0 <= seg.clip < len(self.clips) else None
+                x0, x1 = X(seg.start * spb), X(seg.end * spb)
+                if x1 < -5 or x0 > W + 5:
+                    continue
+                sel = self._in_sel(seg)
+                clip = self.clips[seg.clip] if 0 <= seg.clip < len(self.clips) else None
+                yb = yv + hv - 2
+                c.create_rectangle(x0, yv, x1, yb, fill=mix(C["cyan"], C["field"], 0.72),
+                                   outline=C["accent"] if sel else C["cyan"], width=2 if sel else 1)
+                if clip is not None and clip.ready and tr == 0:               # Loop-Grenzen und Treffer innerhalb des Segments
+                    pl = clip.plan
+                    U, T = self._axis(clip)
+                    t0, t1 = seg.start * spb, seg.end * spb
+                    ub = U(t0) if seg.restart else 0.0
+                    avg = (x1 - x0) / max(U(t1) - U(t0), 1e-9) * pl.bpl
+                    if avg >= 10:
+                        u_lo, u_hi = U(max(t0, v0)), U(min(t1, v0 + vd))
+                        for k in range(math.floor((u_lo - ub - pl.shift) / pl.bpl), math.ceil((u_hi - ub - pl.shift) / pl.bpl) + 1):
+                            tb = T(ub + k * pl.bpl + pl.shift)
+                            if t0 - 1e-9 <= tb <= t1 + 1e-9:
+                                c.create_line(X(tb), yv + 2, X(tb), yb - 2, fill=mix(C["cyan"], C["field"], 0.35))
+                            for hb in pl.hit_beats():
+                                th = T(ub + k * pl.bpl + hb + pl.shift)
+                                if t0 - 1e-9 <= th <= t1 + 1e-9:
+                                    c.create_rectangle(X(th) - 3, yb - 12, X(th) + 3, yb - 6, outline="", fill=C["accent"])
+                for beats, left in ((seg.fade_in, True), (seg.fade_out, False)):      # Ein-/Ausblend-Rampen
+                    if beats > 0:
+                        fw = min(X((seg.start + beats) * spb) - x0, x1 - x0)
+                        if left:
+                            c.create_polygon(x0, yv, x0 + fw, yv, x0, yb, fill=C["bg"], outline="")
+                        else:
+                            c.create_polygon(x1, yv, x1 - fw, yv, x1, yb, fill=C["bg"], outline="")
+                if seg.trans != "none" and seg.trans_beats > 0:                          # Uebergang auf dem Schnitt
+                    prev = next((p for p in self.segs if p.kind == "clip" and p.track == tr and p is not seg and abs(p.end - seg.start) < 1e-6), None)
+                    if prev is not None:
+                        half = min(seg.trans_beats, prev.length, seg.length) / 2.0
+                        xa, xb = X((seg.start - half) * spb), X((seg.start + half) * spb)
+                        c.create_polygon(xa, yv, xb, yb, xb, yv, xa, yb, fill=mix(C["accent"], C["field"], 0.45),
+                                         outline=C["accent"])
+                        if xb - xa > 46:
+                            c.create_text((xa + xb) / 2, yv + hv / 2 - 1, text=cp.TRANSITIONS[seg.trans], fill=C["on_accent"],
+                                          font=self.f_small)
+                if seg.fx:
+                    c.create_text(x1 - 4, yv + 9, anchor="e", font=self.f_small, fill=C["green"], text="FX%d" % len(seg.fx))
+                if x1 - x0 > 40:
+                    label = "%02d %s%s" % (seg.clip + 1, clip.name if clip else "?", ("  %d%%" % round(seg.opacity * 100)) if tr and seg.opacity < 1 else "")
+                    c.create_text(x0 + 6, yv + 9, anchor="w", font=self.f_small, fill=C["accent"] if sel else C["text"], text=label)
+                self._tl_items.append((x0, yv, x1, yb, idx))
         if not has_clip:
-            c.create_text(8, y_vid + vid_h / 2 - 1, anchor="w", font=self.f_small, fill=C["dim"],
+            c.create_text(8, y_vid + (n_tr - 1) * ov_h + vid_h / 2 - 1, anchor="w", font=self.f_small, fill=C["dim"],
                           text="VIDEO  -  Clips hinzufügen: sie reihen sich hier hintereinander an")
         # ---- Text-Spur
-        lanes = self._text_lanes()
-        n_lanes = max(1, min(3, (max(lanes.values()) + 1) if lanes else 1))
         for li in range(n_lanes):
             c.create_rectangle(0, y_txt + li * lane_h, W, y_txt + (li + 1) * lane_h - 2, width=0, fill=C["field"])
         if not lanes:
@@ -1964,7 +2433,7 @@ class App:
             if x1 < -5 or x0 > W + 5:
                 continue
             y0 = y_txt + lane * lane_h
-            sel = idx == self.sel_seg
+            sel = self._in_sel(seg)
             c.create_rectangle(x0, y0, x1, y0 + lane_h - 2, fill=mix(C["accent"], C["field"], 0.7),
                                outline=C["accent"], width=2 if sel else 1)
             if x1 - x0 > 30:
@@ -1972,6 +2441,16 @@ class App:
                 c.create_text(x0 + 5, y0 + (lane_h - 2) / 2, anchor="w", font=self.f_small, fill=C["on_accent"],
                               text=first[:int((x1 - x0) / 7)])
             self._tl_items.append((x0, y0, x1, y0 + lane_h - 2, idx))
+        if self.loop_a is not None and self.loop_b is not None and self.loop_b > self.loop_a:
+            xa, xb = X(self.loop_a * spb), X(self.loop_b * spb)
+            on = self.loop_var.get()
+            col = C["green"] if on else C["dim"]
+            c.create_rectangle(xa, 0, xb, H, outline="", fill=col, stipple="gray12")
+            c.create_rectangle(xa, 0, xb, 6, outline="", fill=col)
+            c.create_line(xa, 0, xa, H, fill=col, dash=(4, 3))
+            c.create_line(xb, 0, xb, H, fill=col, dash=(4, 3))
+            c.create_text(xa + 3, 15, anchor="w", font=self.f_small, fill=col, text="A")
+            c.create_text(xb - 3, 15, anchor="e", font=self.f_small, fill=col, text="B")
         c.create_line(0, H - 1, W, H - 1, fill=C["line"])
         self._move_playhead(create=True)
         self._update_scrollbar()
@@ -2040,26 +2519,79 @@ class App:
         idx, zone = self._tl_hit(e.x, e.y)
         self.tl.configure(cursor="sb_h_double_arrow" if zone in ("l", "r") else "fleur" if idx is not None else "crosshair")
 
+    def _track_at(self, y):
+        """Videospur an der Hoehe y der Zeitleiste (None ausserhalb der Spuren)."""
+        n = self.track_count()
+        y0 = self.TL_TOP + self.TL_SONG + 2
+        if y < y0 or y > y0 + (n - 1) * self.TL_OV + self.TL_VID:
+            return None
+        k = min(n - 1, int((y - y0) // self.TL_OV))
+        return n - 1 - k
+
+    def _drag_context(self, idx, x, zone):
+        """Ausgangslage fuer das Ziehen von Segment idx (Nachbarn in derselben Spur, Luecken, Grenzen)."""
+        seg = self.segs[idx]
+        others, k0, gaps, t0 = [], 0, [], 0.0
+        if seg.kind == "clip":
+            order0 = sorted((s for s in self.segs if s.kind == "clip" and s.track == seg.track), key=lambda s: s.start)
+            others = [(s, s.start, s.length) for s in order0 if s is not seg]       # Ausgangslage der Nachbarn
+            k0 = order0.index(seg)                                                  # Platz in der Reihenfolge
+            gaps = [max(0.0, b.start - a.end) for a, b in zip(order0, order0[1:])]  # Luecken zwischen den Plaetzen
+            t0 = order0[0].start
+        return dict(idx=idx, zone=zone, x=x, start=seg.start, length=seg.length, kind=seg.kind,
+                    others=others, k0=k0, gaps=gaps, t0=t0,
+                    lo=(others[k0 - 1][1] + others[k0 - 1][2]) if k0 > 0 else 0.0,
+                    hi=others[k0][1] if k0 < len(others) else float("inf"))
+
+    def _free_start(self, track, start, length, exclude):
+        """Naechste freie Stelle in `track` fuer ein Segment der Laenge `length` (moeglichst nahe an `start`)."""
+        order = sorted((s for s in self.segs if s.kind == "clip" and s.track == track and s is not exclude), key=lambda s: s.start)
+        gaps, prev = [], 0.0
+        for o in order:
+            gaps.append((prev, o.start))
+            prev = max(prev, o.end)
+        gaps.append((prev, float("inf")))
+        best = None
+        for lo, hi in gaps:
+            if hi - lo >= length - 1e-9:
+                pos = max(lo, min(start, hi - length))
+                if best is None or abs(pos - start) < abs(best - start):
+                    best = pos
+        return best if best is not None else prev
+
     def _tl_press(self, e):
+        st = getattr(e, "state", 0)
+        ctrl, shift = bool(st & 0x4), bool(st & 0x1)
+        self._band = self._loopdrag = None
         idx, zone = self._tl_hit(e.x, e.y)
         if idx is not None:                         # Segment: auswaehlen, verschieben, umsortieren oder Laenge aendern
-            self.select_seg(idx)
-            seg = self.segs[idx]
             self._was_playing = False
-            others, k0, gaps, t0 = [], 0, [], 0.0
+            if ctrl:                                # Strg+Klick: zur Auswahl hinzufuegen / entfernen
+                self.select_seg(idx, toggle=True)
+                self._drag = None
+                return
+            seg = self.segs[idx]
+            if len(self.sel_objs) > 1 and self._in_sel(seg) and zone == "m":      # Gruppe gemeinsam verschieben
+                self._drag = dict(kind="group", idx=idx, zone="m", x=e.x,
+                                  items=[(s, s.start) for s in self.segs if self._in_sel(s)])
+                return
+            self.select_seg(idx)
             if seg.kind == "clip":
-                order0 = sorted((s for s in self.segs if s.kind == "clip"), key=lambda s: s.start)
-                others = [(s, s.start, s.length) for s in order0 if s is not seg]       # Ausgangslage der Nachbarn
-                k0 = order0.index(seg)                                                  # Platz in der Reihenfolge
-                gaps = [max(0.0, b.start - a.end) for a, b in zip(order0, order0[1:])]  # Luecken zwischen den Plaetzen
-                t0 = order0[0].start
-            self._drag = dict(idx=idx, zone=zone, x=e.x, start=seg.start, length=seg.length, kind=seg.kind,
-                              others=others, k0=k0, gaps=gaps, t0=t0,
-                              lo=(others[k0 - 1][1] + others[k0 - 1][2]) if k0 > 0 else 0.0,
-                              hi=others[k0][1] if k0 < len(others) else float("inf"))
+                self.active_track = seg.track
+            self._drag = self._drag_context(idx, e.x, zone)
             return
-        self._drag = None                           # sonst: Abspielposition setzen (scrubben)
-        self._was_playing = self.playing
+        self._drag = None
+        if shift:                                   # Umschalt+Ziehen: Schleifenbereich A-B
+            self._loopdrag = self._x_to_t(e.x) * self.bpm / 60.0
+            return
+        if ctrl:                                    # Strg+Ziehen: Auswahlrahmen
+            self._band = (e.x, e.y)
+            return
+        tr = self._track_at(e.y)                    # Klick in eine Spur macht sie zur aktiven Spur (fuer neue Clips)
+        if tr is not None and tr != self.active_track:
+            self.active_track = tr
+            self._redraw_tl()
+        self._was_playing = self.playing           # sonst: Abspielposition setzen (scrubben)
         if self.playing:
             self.pause()
         self.seek(self._x_to_t(e.x))
@@ -2068,6 +2600,8 @@ class App:
         """Magnet an Segmentkanten: Start oder Ende rasten an der Kante eines anderen Segments (oder am Abspielkopf) ein,
         wenn sie naeher als `thr` Beats sind. Sonst bleibt `start` unveraendert."""
         edges = [e for s in self.segs if s is not exclude for e in (s.start, s.end)] + [self.pos * self.bpm / 60.0]
+        if self.bassmag_var.get():
+            edges += self._onsets_beats()                                   # Bass-Hits als Magnetpunkte
         best = None
         for edge in edges:
             for off in (0.0, length):
@@ -2077,17 +2611,46 @@ class App:
         return best[1] if best else start
 
     def _tl_drag(self, e):
+        if self._band is not None:
+            self.tl.delete("band")
+            self.tl.create_rectangle(self._band[0], self._band[1], e.x, e.y, outline=C["cyan"], dash=(3, 2), tags="band")
+            return
+        if self._loopdrag is not None:
+            b = self._x_to_t(e.x) * self.bpm / 60.0
+            self.loop_a, self.loop_b = min(self._loopdrag, b), max(self._loopdrag, b)
+            self._redraw_tl()
+            return
         if self._drag is None:
             self.seek(self._x_to_t(e.x))
             return
         d = self._drag
-        seg = self.segs[d["idx"]]
         v0, vd, _ = self._view()
         W = max(self.tl.winfo_width(), 1)
         spb = 60.0 / self.bpm
         step = (self._grid_step() / spb) if self.magnet_var.get() else 0.0625      # in Beats
         snap = lambda v: round(v / step) * step                                   # noqa: E731
         delta = (e.x - d["x"]) / W * vd / spb
+        if d["kind"] == "group":
+            delta = max(snap(delta), -min(st for _, st in d["items"]))
+            for sg, st0 in d["items"]:
+                sg.start = st0 + delta
+            self._load_seg_ui()
+            self._redraw_tl()
+            self._refresh_preview(force=True)
+            return
+        seg = self.segs[d["idx"]]
+        if d["zone"] == "m" and d["kind"] == "clip" and getattr(e, "y", None) is not None:
+            tr = self._track_at(e.y)
+            if tr is not None and tr != seg.track:          # in eine andere Spur ziehen
+                for (o, os_, _) in d["others"]:
+                    o.start = os_
+                seg.track = self.active_track = tr
+                seg.start = self._free_start(tr, max(0.0, d["start"] + snap(delta)), seg.length, seg)
+                self._drag = self._drag_context(d["idx"], e.x, "m")
+                self._load_seg_ui()
+                self._redraw_tl()
+                self._refresh_preview(force=True)
+                return
         minlen = max(step, 0.25)
         thr = 7.0 / max(W / vd * spb, 1e-9)                                       # 7 Pixel in Beats
         if d["zone"] == "m":
@@ -2118,6 +2681,27 @@ class App:
         self._refresh_preview(force=True)
 
     def _tl_release(self, e):
+        if self._band is not None:
+            x0, y0 = self._band
+            lo_x, hi_x, lo_y, hi_y = min(x0, e.x), max(x0, e.x), min(y0, e.y), max(y0, e.y)
+            self._band = None
+            self.tl.delete("band")
+            hit = [it[4] for it in self._tl_items if it[2] >= lo_x and it[0] <= hi_x and it[3] >= lo_y and it[1] <= hi_y]
+            if hit:
+                self.sel_objs = [self.segs[i] for i in hit]
+                self.sel_seg = hit[-1]
+                self._load_seg_ui()
+            self._redraw_tl()
+            return
+        if self._loopdrag is not None:
+            self._loopdrag = None
+            if self.loop_a is not None and self.loop_b is not None and self.loop_b - self.loop_a < 0.5:
+                self.loop_a = self.loop_b = None                                  # nur geklickt: Bereich loeschen
+                self.loop_var.set(False)
+            else:
+                self.loop_var.set(True)
+            self._redraw_tl()
+            return
         if self._drag is not None:
             self._drag = None
             return
@@ -2202,7 +2786,7 @@ class App:
             c.rebuild()
         self.segs = [cp.Seg.from_dict(d) for d in st["segs"]]
         self.sel = min(self.sel, len(self.clips) - 1) if self.clips and self.sel is not None else (0 if self.clips else None)
-        self.sel_seg = None
+        self.sel_seg, self.sel_objs = None, []
         self._refresh_list()
         self._layout_tiles()
         self._update_song_info()
@@ -2266,6 +2850,8 @@ class App:
                        "auto_mode": c.auto_mode} for c in self.clips],
             "segments": [sg.to_dict() for sg in self.segs],
             "selected": self.sel, "selected_seg": self.sel_seg,
+            "loop": {"a": self.loop_a, "b": self.loop_b, "on": bool(self.loop_var.get())},
+            "tracks": self.track_count(),
         }
 
     def _snapshot(self):
@@ -2286,12 +2872,185 @@ class App:
         name = os.path.basename(self.project_path) if self.project_path else "Neues Projekt"
         self.root.title("RhythmLoop  //  BD-Editor  -  %s%s" % (name, " *" if self.is_dirty() else ""))
 
+    # ---- Automatische Sicherung
+    def _autosave_path(self):
+        return os.path.join(os.path.dirname(_settings_file()), "autosave.rlp")
+
+    def autosave(self, force=False):
+        """Projekt in die Sicherungsdatei schreiben (nur wenn es ungespeicherte Aenderungen gibt). Rueckgabe: geschrieben?"""
+        self._autosave_t = time.time()
+        if self.exporting or not (self.clips or self.song or self.segs):
+            return False
+        if not force and not self.is_dirty():
+            return False
+        path = self._autosave_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.project_dict(), fh, indent=1)
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            return False
+
+    def clear_autosave(self):
+        try:
+            os.remove(self._autosave_path())
+        except OSError:
+            pass
+
+    def restore_autosave(self):
+        """Beim Start: gesichertes Projekt anbieten (Programm wurde nicht normal beendet). Rueckgabe: wiederhergestellt?"""
+        path = self._autosave_path()
+        if not os.path.exists(path):
+            return False
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            ok = isinstance(d, dict) and (d.get("clips") or d.get("segments") or d.get("song"))
+            when = time.strftime("%d.%m.%Y %H:%M", time.localtime(os.path.getmtime(path)))
+        except (OSError, ValueError):
+            ok, when = False, ""
+        if not ok:
+            self.clear_autosave()
+            return False
+        if not self.ask_yn("RhythmLoop", "Es gibt eine automatische Sicherung vom %s (das Programm wurde nicht normal beendet).\n\n"
+                                        "Wiederherstellen?" % when):
+            self.clear_autosave()
+            return False
+        keep = {k: self._settings.get(k) for k in ("last_project", "last_project_dir")}
+        if not self.load_project(path):
+            return False
+        for k, v in keep.items():
+            if v is None:
+                self._settings.pop(k, None)
+            else:
+                self._settings[k] = v
+        save_settings(self._settings)
+        self.project_path = None                           # beim Speichern nach einem Namen fragen
+        self._pending_snapshot, self._saved_snap = False, ""      # gilt als ungespeichert
+        self._update_title()
+        self.set_status("Automatische Sicherung vom %s wiederhergestellt - bitte speichern (Strg+S)." % when)
+        return True
+
+    # ---- Dateien ins Fenster ziehen
+    def _on_drop(self, paths):
+        """Abgelegte Dateien: Videos/GIFs -> Clips, Audio -> Lied, .rlp -> Projekt."""
+        cl = dnd.classify_drop(paths)
+        done = []
+        if cl["project"]:
+            if self._confirm_discard():
+                self.load_project(cl["project"][0])
+            return cl
+        if cl["audio"]:
+            self.load_song(cl["audio"][0])
+            done.append("Lied")
+        if cl["clips"]:
+            self.add_clips(cl["clips"])
+            done.append("%d Clip(s)" % len(cl["clips"]))
+        if cl["other"]:
+            self.set_status("Nicht unterstützt: %s" % ", ".join(os.path.basename(p) for p in cl["other"][:3]), warn=True)
+        elif done:
+            self.set_status("Abgelegt: %s." % " + ".join(done))
+        return cl
+
+    # ---- Auto-Schnitt
+    def run_autocut(self, clip_ids, start, end, grid="bar", step=1, order="seq", track=0, trans="none", trans_beats=1.0,
+                    pack=None, replace=True, fit="cover"):
+        """Clips automatisch auf Takte/Beats/Bass-Hits verteilen. Rueckgabe: Anzahl neuer Segmente."""
+        clip_ids = [i for i in clip_ids if 0 <= i < len(self.clips)]
+        if not clip_ids or end <= start:
+            self.set_status("Auto-Schnitt: Clips wählen und Bereich Start < Ende angeben.", warn=True)
+            return 0
+        new = ac.plan(clip_ids, start, end, grid, step, order, track, trans, trans_beats, pack, fit, bar_beats=self.bar,
+                      onsets=self._onsets_beats(), seed=int(time.time()) & 0xFFFF)
+        if not new:
+            return 0
+        if replace:
+            self.segs = [sg for sg in self.segs if not (sg.kind == "clip" and sg.track == track and sg.start < end and sg.end > start)]
+        self.segs.extend(new)
+        self.n_tracks = max(self.n_tracks, track + 1)
+        self.active_track = track
+        self._refresh_list()
+        self.sel_objs, self.sel_seg = list(new), len(self.segs) - 1
+        self._load_seg_ui()
+        self._redraw_tl()
+        self._refresh_preview(force=True)
+        self.set_status("Auto-Schnitt: %d Schnitte (Strg+Z macht es rückgängig)." % len(new))
+        return len(new)
+
+    def autocut_dialog(self):
+        if not self.clips:
+            messagebox.showinfo("Auto-Schnitt", "Zuerst Clips laden.")
+            return
+        spb = 60.0 / self.bpm
+        if self.loop_a is not None and self.loop_b is not None and self.loop_b > self.loop_a:
+            a0, b0 = self.loop_a, self.loop_b
+        else:
+            a0, b0 = 0.0, (self.total_t() / spb if self.song else 32.0)
+        d = tk.Toplevel(self.root)
+        d.title("Auto-Schnitt")
+        d.configure(bg=C["raised"])
+        d.transient(self.root)
+        d.grab_set()
+        grid_by = {"Takte": "bar", "Beats": "beat", "Bass-Hits": "bass"}
+        order_by = {"der Reihe nach": "seq", "zufällig (keine direkte Wiederholung)": "random"}
+        grid, step = tk.StringVar(value="Takte"), tk.IntVar(value=1)
+        order = tk.StringVar(value="der Reihe nach")
+        start, end = tk.DoubleVar(value=round(a0, 2)), tk.DoubleVar(value=round(b0, 2))
+        track = tk.StringVar(value=TRACK_LABELS[self.active_track])
+        trans = tk.StringVar(value=cp.TRANSITIONS["none"])
+        pack = tk.StringVar(value="(keine)")
+        replace = tk.BooleanVar(value=True)
+        pad = dict(padx=14, pady=4)
+        tk.Label(d, text="// AUTO-SCHNITT", fg=C["accent"], bg=C["raised"], font=self.f_head).grid(row=0, column=0, columnspan=2, sticky="w", **pad)
+        rows = [("Schnitt auf", self._combo(d, grid, list(grid_by), 12)),
+                ("jeden n-ten", self._spin(d, step, 1, 16, 1, width=5)),
+                ("Reihenfolge", self._combo(d, order, list(order_by), 34)),
+                ("Start (Beat)", self._spin(d, start, 0, 100000, 1, width=8, fmt="%.2f")),
+                ("Ende (Beat)", self._spin(d, end, 0, 100000, 1, width=8, fmt="%.2f")),
+                ("Videospur", self._combo(d, track, TRACK_LABELS, 20)),
+                ("Übergang", self._combo(d, trans, list(TRANS_BY_LABEL), 18)),
+                ("Effekt-Paket", self._combo(d, pack, ["(keine)"] + list(fxm.PACKS), 18))]
+        for r_, (lab, w_) in enumerate(rows, 1):
+            self._label(d, lab).grid(row=r_, column=0, sticky="w", **pad)
+            w_.grid(row=r_, column=1, sticky="w", **pad)
+        self._label(d, "Clips (Strg/Umschalt = mehrere)").grid(row=9, column=0, sticky="nw", **pad)
+        lb = tk.Listbox(d, selectmode="extended", height=min(8, max(3, len(self.clips))), width=36, bg=C["field"], fg=C["text"],
+                        selectbackground=C["cyan"], selectforeground=C["on_accent"], font=self.f_small, relief="flat",
+                        highlightthickness=1, highlightbackground=C["line2"], activestyle="none", exportselection=False)
+        for i, c_ in enumerate(self.clips):
+            lb.insert("end", "%02d  %s" % (i + 1, c_.name))
+        lb.selection_set(0, "end")
+        lb.grid(row=9, column=1, sticky="w", **pad)
+        self._check(d, "Vorhandene Segmente dieser Spur im Bereich ersetzen", replace, lambda: None).grid(row=10, column=0, columnspan=2, sticky="w", **pad)
+        self._label(d, "Bass-Hits: nur mit geladenem Lied. Zu kurze Schnitte (unter ½ Beat) werden zusammengelegt.", wraplength=420).grid(
+            row=11, column=0, columnspan=2, sticky="w", **pad)
+
+        def go():
+            try:
+                ids = list(lb.curselection())
+                n = self.run_autocut(ids, float(start.get()), float(end.get()), grid_by[grid.get()], int(step.get()),
+                                     order_by[order.get()], TRACK_BY_LABEL.get(track.get(), 0), TRANS_BY_LABEL.get(trans.get(), "none"),
+                                     1.0, None if pack.get() == "(keine)" else pack.get(), bool(replace.get()))
+            except (tk.TclError, ValueError):
+                return
+            if n:
+                d.destroy()
+        bar = tk.Frame(d, bg=C["raised"])
+        bar.grid(row=12, column=0, columnspan=2, sticky="e", **pad)
+        self._btn(bar, "Abbrechen", d.destroy, w=100, bg=C["raised"]).pack(side="left", padx=6)
+        self._btn(bar, "Erzeugen", go, primary=True, w=110, bg=C["raised"]).pack(side="left")
+
     def _housekeeping(self):
         if self._pending_snapshot and not self._song_busy and all(c.state != "lädt" for c in self.clips):
             self._saved_snap, self._pending_snapshot = self._snapshot(), False   # Projekt fertig geladen: Bezugspunkt
         self._update_title()
         if not self.playing:
             self._sync_audio()
+        if time.time() - self._autosave_t >= AUTOSAVE_S:
+            self.autosave()
 
     def save_project(self, save_as=False, path=None):
         path = path or (None if save_as else self.project_path)
@@ -2314,6 +3073,7 @@ class App:
         self.project_path, self._saved_snap = path, self._snapshot()
         self._remember(path)
         self._update_title()
+        self.clear_autosave()
         self.set_status("Projekt gespeichert: %s" % path)
         return True
 
@@ -2337,6 +3097,9 @@ class App:
         self.stop()
         self._song_gen += 1                 # laufende Lied-Analyse verwerfen
         self.clips, self.sel, self.segs, self.sel_seg = [], None, [], None
+        self.sel_objs, self.n_tracks, self.active_track = [], 1, 0
+        self.loop_a = self.loop_b = None
+        self.loop_var.set(False)
         self.song, self.wave, self.bass, self.bass_abs, self._bass_cache = None, None, None, [], None
         self.song_pcm, self._aud_cache, self._audio_fp, self.audio.pcm = None, {}, None, None
         self.offset_adj, self.pos, self.view_dur = 0.0, 0.0, None
@@ -2388,6 +3151,13 @@ class App:
         self.vol_var.set(num(st.get("volume"), 0, 200, 100.0))
         self.magnet_var.set(bool(st.get("magnet", True)))
         self.bpm_var.set(num(d.get("bpm"), 30, 300, 120.0))
+        lp = d.get("loop") if isinstance(d.get("loop"), dict) else {}
+        la, lb = lp.get("a"), lp.get("b")
+        ok_loop = all(isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 for v in (la, lb)) and lb > la
+        self.loop_a, self.loop_b = (float(la), float(lb)) if ok_loop else (None, None)
+        self.loop_var.set(bool(lp.get("on")) and ok_loop)
+        self.n_tracks = int(num(d.get("tracks"), 1, cp.TRACKS, 1))
+        self.active_track = 0
         missing, idx_map = [], {}
         for old_i, e in enumerate(d.get("clips") or []):
             p = find(e) if isinstance(e, dict) else None
@@ -2534,13 +3304,15 @@ class App:
         clips = [types.SimpleNamespace(path=c.path, ana=c.ana, plan=c.plan) for c in self.clips]
         clocks = {i: self.bass_clock() for i, c in enumerate(self.clips) if self._eff_ref(c) == "bass"}
         bpm, song, off, fade, vol = self.bpm, self.song, self.offset(), self._fade(), self._vol()
+        onsets, bar_beats = list(self._onsets_beats()), self.bar
 
         def work():
             def prog(k, total):
                 self._post(lambda: self.set_status("Exportiere %s ... %d %%" % (os.path.basename(out), 100 * k // max(total, 1))))
             return cp.export_project(segs, clips, bpm, size, int(fps), out,
                                      audio=song["path"] if song and fmt == "mp4" else None, audio_offset=off,
-                                     clocks=clocks, fade=fade, until_song=until_song, progress=prog, song_volume=vol)
+                                     clocks=clocks, fade=fade, until_song=until_song, progress=prog, song_volume=vol,
+                                     onsets=onsets, bar_beats=bar_beats)
 
         def done(res_):
             self.exporting = False
@@ -3144,6 +3916,257 @@ def selftest(app, ffmpeg_out):
     app._apply_seg()
     assert arms(export("stumm")) is None, "Lied stumm und Video-Ton aus: es darf keine Tonspur entstehen"
     app.vol_var.set(100)                 # fuer den Screenshot: Normalzustand
+    # ---- 11) Mehrere Spuren, Effekte, Mehrfachauswahl, Schleife A-B, Mausposition, Autosave, Drop, Auto-Schnitt
+    evs = lambda x, y, st=0: types.SimpleNamespace(x=x, y=y, state=st)             # noqa: E731
+    app.view_var.set("Programm")
+    app._layout_tiles()
+    app.select_seg(None)
+    app.pos = 0.0
+    h1 = int(float(app.tl.cget("height")))
+    app.add_track(1)
+    pump(0.05)
+    assert app.track_count() == 2 and app.active_track == 1, "Spur hinzufuegen"
+    assert int(float(app.tl.cget("height"))) > h1, "Zeitleiste muss mit einer Spur hoeher werden"
+    base_clip = csegs()[0].clip
+    app.add_segment(base_clip, start=0.0, length=4.0)
+    ov = app.segs[-1]
+    assert ov.track == 1 and ov.start == 0.0, "Neuer Clip gehoert in die aktive Spur"
+    app.select_seg(len(app.segs) - 1)
+    pump(0.05)
+    assert app.seg_layer_f.winfo_manager() == "pack", "Bild-in-Bild-Felder fehlen bei Spur 2"
+    ref0 = app._render_program(tt(1.0)).copy()
+    app.s_opac.set(100), app.s_scale.set(40), app.s_px.set(75), app.s_py.set(25)
+    app.s_blend.set(cp.BLENDS["add"])
+    app._apply_seg()
+    assert (ov.opacity, ov.scale, ov.px, ov.py, ov.blend) == (1.0, 0.4, 0.75, 0.25, "add"), (ov.opacity, ov.scale, ov.px)
+    assert not np.array_equal(app._render_program(tt(1.0)), ref0), "Overlay-Spur ist in der Vorschau nicht sichtbar"
+    # Ziehen in eine andere Spur
+    app._redraw_tl()
+    it = next(i for i in app._tl_items if i[4] == app.segs.index(ov))
+    cx, cy = (it[0] + it[2]) / 2, (it[1] + it[3]) / 2
+    y_v1 = app.TL_TOP + app.TL_SONG + 2 + (app.track_count() - 1) * app.TL_OV + 10
+    app._tl_press(evs(cx, cy))
+    app._tl_drag(evs(cx + 2, y_v1))
+    app._tl_release(evs(cx, y_v1))
+    assert ov.track == 0, "Ziehen in die untere Spur"
+    same = sorted((s for s in csegs() if s.track == 0), key=lambda s: s.start)
+    assert all(b.start >= a.end - 1e-9 for a, b in zip(same, same[1:])), "Spur 1 darf sich nicht ueberlappen: %s" % [(s.start, s.end) for s in same]
+    app._redraw_tl()
+    it = next(i for i in app._tl_items if i[4] == app.segs.index(ov))
+    y_v2 = app.TL_TOP + app.TL_SONG + 2 + 10
+    app._tl_press(evs((it[0] + it[2]) / 2, (it[1] + it[3]) / 2))
+    app._tl_drag(evs((it[0] + it[2]) / 2 + 1, y_v2))
+    app._tl_release(evs(0, 0))
+    assert ov.track == 1, "Ziehen zurueck in die obere Spur"
+    ov.start = 0.0
+    # Bild-in-Bild und Text mit der Maus verschieben (im Programmfenster)
+    app.pos = tt(1.0)
+    app._refresh_program(force=True)
+    org = app._pv_origin()
+    W_, H_ = app.pv_size
+    hit = app.pv_hit(0.75 * W_, 0.25 * H_)
+    assert hit and hit[0] is ov and hit[1] == "pip", "PiP-Treffer fehlt: %s" % (hit,)
+    app._pv_press(ev(org[0] + 0.75 * W_, org[1] + 0.25 * H_))
+    app._pv_drag(ev(org[0] + 0.3 * W_, org[1] + 0.7 * H_))
+    app._pv_release(ev(0, 0))
+    assert abs(ov.px - 0.3) < 0.02 and abs(ov.py - 0.7) < 0.02, "PiP wurde nicht verschoben: %.2f/%.2f" % (ov.px, ov.py)
+    ov.px = ov.py = 0.5
+    app.add_text()
+    tseg = app.segs[-1]
+    tseg.start, tseg.length, tseg.anim_in, tseg.anim_out, tseg.text = 0.0, 8.0, "none", "none", "TEST"
+    app.pos = tt(1.0)
+    app._refresh_program(force=True)
+    cmp_ = cp.Composer(app.segs, app.bpm, app.pv_size, app.provider, 0.0)
+    (t_seg, (rx, ry, rw, rh)), = [r for r in cmp_.text_rects(app.pos) if r[0] is tseg]
+    app._pv_press(ev(org[0] + rx + rw / 2, org[1] + ry + rh / 2))
+    assert app.segs[app.sel_seg] is tseg and app._pvdrag, "Text-Treffer fehlt"
+    app._pv_drag(ev(org[0] + 0.25 * W_, org[1] + 0.2 * H_))
+    app._pv_release(ev(0, 0))
+    assert abs(tseg.tx - 0.25) < 0.03 and abs(tseg.ty - 0.2) < 0.03, "Text wurde nicht verschoben: %.2f/%.2f" % (tseg.tx, tseg.ty)
+    app._text_pos_reset()
+    assert tseg.tx == -1.0 and tseg.ty == -1.0
+    app.delete_seg()                                                              # Text wieder weg
+
+    # Effekte: Paket, einzeln bearbeiten, Wirkung im Bild, Projekt
+    seg = csegs()[0]
+    app.select_seg(app.segs.index(seg))
+    app._fx_pack_apply("Cyberpunk", False)
+    assert len(seg.fx) == 4 and app.lst_fx.size() == 4, "Effekt-Paket"
+    app.fx_type.set(fxm.EFFECTS["glitch"])
+    app._fx_add()
+    assert len(seg.fx) == 5 and seg.fx[-1]["type"] == "glitch"
+    app.lst_fx.selection_clear(0, "end")
+    app.lst_fx.selection_set(0)
+    app._on_fx_select()
+    app.fx_amount.set(10)
+    app._fx_edit()
+    assert abs(seg.fx[0]["amount"] - 0.1) < 1e-9 and "10 %" in app.lst_fx.get(0), "Effekt bearbeiten"
+    app._fx_remove()
+    assert len(seg.fx) == 4
+    seg.fx = [fxm.make_fx("strobe", 1.0, "always")]
+    app.pos = tt(2.0)
+    dark = app._render_program(app.pos)
+    seg.fx = []
+    bright = app._render_program(app.pos)
+    assert dark.mean() < bright.mean() * 0.5, "Strobe-Effekt wirkt in der Vorschau nicht"
+    seg.fx = fxm.pack_fx("Neon-Nacht")
+    pj5 = os.path.join(tmp, "proj", "fx" + PROJECT_EXT)
+    app.loop_a, app.loop_b = 2.0, 6.0
+    app.loop_var.set(True)
+    assert app.save_project(path=pj5)
+    n_segs, fx_ref = len(app.segs), [dict(e) for e in seg.fx]
+    app._reset_project()
+    assert app.load_project(pj5)
+    pump(until=lambda: ready() and app.song is not None)
+    assert len(app.segs) == n_segs and app.track_count() == 2, "Spuren/Segmente nach dem Laden"
+    assert any(s.fx == fx_ref for s in app.segs), "Effekte nicht im Projekt gespeichert"
+    assert any(s.track == 1 and s.scale == 0.4 for s in app.segs), "Ebenen-Werte nicht im Projekt"
+    assert (app.loop_a, app.loop_b, app.loop_var.get()) == (2.0, 6.0, True), "Schleife nicht im Projekt"
+
+    # Mehrfachauswahl: Strg+Klick, Rahmen, Gruppe verschieben/kopieren/loeschen
+    app._redraw_tl()
+    cs = [s for s in csegs() if s.track == 0]
+    a_, b_ = app.segs.index(cs[0]), app.segs.index(cs[1])
+    app.select_seg(a_)
+    app.select_seg(b_, toggle=True)
+    assert sorted(app.sel_indices()) == sorted([a_, b_]), "Strg+Klick"
+    app._load_seg_ui()
+    assert app.seg_multi_f.winfo_manager() == "pack", "Panel fuer Mehrfachauswahl"
+    st0 = [cs[0].start, cs[1].start]
+    ppb2 = app.tl.winfo_width() * (60.0 / app.bpm) / app._view()[1]
+    itm = next(i for i in app._tl_items if i[4] == a_)
+    cx, cy = (itm[0] + itm[2]) / 2, (itm[1] + itm[3]) / 2
+    app._tl_press(evs(cx, cy))
+    app._tl_drag(evs(cx + 2.1 * ppb2, cy))
+    app._tl_release(evs(cx, cy))
+    d0, d1 = cs[0].start - st0[0], cs[1].start - st0[1]
+    assert d0 > 1.5 and abs(d0 - d1) < 1e-6, "Gruppe muss gemeinsam wandern: %.2f %.2f" % (d0, d1)
+    hh = int(float(app.tl.cget("height")))
+    app._tl_press(evs(1, 1, 0x4))
+    app._tl_drag(evs(app.tl.winfo_width() - 2, hh - 2, 0x4))
+    app._tl_release(evs(app.tl.winfo_width() - 2, hh - 2, 0x4))
+    assert len(app.sel_indices()) == len(app._tl_items) > 2, "Auswahlrahmen: %d von %d" % (len(app.sel_indices()), len(app._tl_items))
+    app.select_all()
+    assert len(app.sel_indices()) == len(app.segs)
+    app._fx_pack_apply("Strobe", True)
+    assert all(s.fx and s.fx[0]["type"] == "strobe" for s in csegs()), "Paket auf die ganze Auswahl"
+    app._fx_pack_apply(None, True)
+    assert all(not s.fx for s in csegs())
+    app.select_seg(a_)
+    app.select_seg(b_, toggle=True)
+    n_now = len(app.segs)
+    app.duplicate_seg()
+    assert len(app.segs) == n_now + 2, "Gruppe duplizieren"
+    app._undo_tick(force=True)
+    app.select_seg(a_)
+    app.select_seg(b_, toggle=True)
+    app.delete_seg()
+    assert len(app.segs) == n_now, "Gruppe loeschen"
+    app._undo_tick(force=True)
+    assert app.undo() and len(app.segs) == n_now + 2, "Undo nach Gruppen-Loeschen"
+    app.select_seg(None)
+
+    # Schleife A-B: Umschalt+Ziehen setzt den Bereich, die Wiedergabe springt bei B zurueck nach A
+    app.loop_var.set(False)
+    app.loop_a = app.loop_b = None
+    W_tl = app.tl.winfo_width()
+    xa, xb = app._t_to_x(tt(2.0), W_tl), app._t_to_x(tt(6.0), W_tl)
+    app._tl_press(evs(xa, 3, 0x1))
+    app._tl_drag(evs(xb, 3, 0x1))
+    app._tl_release(evs(xb, 3, 0x1))
+    assert app.loop_var.get() and abs(app.loop_a - 2.0) < 0.6 and abs(app.loop_b - 6.0) < 0.6, (app.loop_a, app.loop_b)
+    la, lb = app.loop_a, app.loop_b
+    app.pos = tt(lb) - 0.05
+    app.play()
+    pump(0.45)
+    assert app.playing and tt(la) - 1e-6 <= app.pos < tt(lb) + 0.05, "Schleife: pos %.2f nicht in [%.2f, %.2f]" % (app.pos, tt(la), tt(lb))
+    app.pause()
+    app.pos = 0.0
+    app.play()                                                                    # Start ausserhalb: springt nach A
+    pump(0.1)
+    assert app.pos >= tt(la) - 0.02, "Wiedergabe muss in der Schleife starten (pos %.2f, A %.2f)" % (app.pos, tt(la))
+    app.pause()
+    app.loop_var.set(False)
+
+    # Auto-Schnitt: auf Takte, Beats und Bass-Hits; Ersetzen; Pakete
+    ids = list(range(len(app.clips)))
+    n = app.run_autocut(ids, 0.0, 16.0, "bar", 1, "seq", 2, "none", 1.0, "Cyberpunk", True)
+    new = sorted((s for s in app.segs if s.track == 2), key=lambda s: s.start)
+    assert n == 4 and [s.start for s in new] == [0, 4, 8, 12] and all(s.length == 4 for s in new), [(s.start, s.length) for s in new]
+    assert all(len(s.fx) == 4 for s in new) and app.track_count() == 3
+    n2 = app.run_autocut(ids, 0.0, 16.0, "beat", 4, "random", 2, "fade", 1.0, None, True)
+    again = sorted((s for s in app.segs if s.track == 2), key=lambda s: s.start)
+    assert n2 == 4 and len(again) == 4 and again[1].trans == "fade" and not again[0].fx, "Ersetzen"
+    n3 = app.run_autocut(ids, 0.0, 12.0, "bass", 2, "seq", 2, "none", 1.0, None, True)
+    bass_segs = sorted((s for s in app.segs if s.track == 2 and s.end <= 12.0 + 1e-6), key=lambda s: s.start)
+    assert n3 >= 3 and abs(bass_segs[0].start) < 1e-9 and abs(bass_segs[-1].end - 12.0) < 1e-6, "Auto-Schnitt auf Bass-Hits (%d)" % n3
+    assert all(abs(a.end - b.start) < 1e-6 for a, b in zip(bass_segs, bass_segs[1:])), "Auto-Schnitt muss luecken- und ueberlappungsfrei sein"
+    assert app.run_autocut([], 0, 8) == 0
+    app.autocut_dialog()                                                          # Dialog baut sich ohne Fehler auf
+    app.root.update()
+    dlg = [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
+    assert dlg, "Auto-Schnitt-Dialog fehlt"
+    for w in dlg:
+        w.destroy()
+
+    # Bass-Magnet (optional): Schnittkanten rasten an Bass-Hits ein
+    ons = app._onsets_beats()
+    assert len(ons) > 10, "Bass-Hits in Beats: %d" % len(ons)
+    mid = ons[5] + 0.04
+    app.bassmag_var.set(True)
+    got = app._snap_edges(mid, 100.0, None, 0.1)
+    assert abs(got - ons[5]) < 1e-9 or min(abs(got - e) for s in app.segs for e in (s.start, s.end)) < 1e-9, "Bass-Magnet"
+    app.bassmag_var.set(False)
+
+    # Automatische Sicherung und Wiederherstellung
+    app.clear_autosave()
+    assert not os.path.exists(app._autosave_path())
+    app.segs[0].start += 0.5
+    assert app.autosave() and os.path.exists(app._autosave_path()), "Autosave schreibt nicht"
+    n_save = len(app.segs)
+    start_save = app.segs[0].start
+    app._reset_project()
+    assert not app.segs
+    app.ask_yn = lambda *a, **k: True
+    assert app.restore_autosave(), "Wiederherstellung"
+    pump(until=lambda: ready() and app.song is not None)
+    assert len(app.segs) == n_save and app.segs[0].start == start_save and app.project_path is None and app.is_dirty(), "Wiederhergestellter Zustand"
+    app.ask_yn = messagebox.askyesno
+    pj6 = os.path.join(tmp, "proj", "nach_sicherung" + PROJECT_EXT)
+    assert app.save_project(path=pj6)
+    assert not os.path.exists(app._autosave_path()), "Speichern raeumt die Sicherung weg"
+    app.autosave(force=True)
+    app.ask_yn = lambda *a, **k: False
+    assert not app.restore_autosave() and not os.path.exists(app._autosave_path()), "Ablehnen loescht die Sicherung"
+    app.ask_yn = messagebox.askyesno
+
+    # Dateien ins Fenster ziehen
+    n_clips = len(app.clips)
+    cl = app._on_drop([g1, os.path.join(tmp, "notiz.txt")])
+    assert cl["clips"] == [g1] and cl["other"] and "Nicht unterstützt" in app.status.cget("text"), "Drop-Klassifizierung"
+    pump(until=ready)
+    assert len(app.clips) == n_clips, "bekannter Clip wird nicht doppelt in die Bibliothek geladen"
+    if sys.platform == "win32":                    # echte Fensternachricht WM_DROPFILES mit einem HDROP
+        import ctypes
+        k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+        k32.GlobalAlloc.restype = ctypes.c_void_p
+        k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        u32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        g3 = os.path.join(tmp, "drop.gif")
+        shutil.copy(g2, g3)
+        data = struct.pack("<IiiII", 20, 0, 0, 0, 1) + (g3 + "\0\0").encode("utf-16-le")
+        h = k32.GlobalAlloc(0x42, len(data))
+        ptr = k32.GlobalLock(h)
+        ctypes.memmove(ptr, data, len(data))
+        k32.GlobalUnlock(h)
+        assert app.drop is not None and app.drop.ok, "Drag&Drop-Ziel nicht eingerichtet"
+        u32.SendMessageW(app.drop.hwnds[0], 0x233, h, 0)
+        pump(0.3)
+        pump(until=ready)
+        assert any(os.path.abspath(c.path) == os.path.abspath(g3) for c in app.clips), "Datei per WM_DROPFILES nicht angenommen"
     with open(ffmpeg_out, "w", encoding="utf-8") as fh:
         fh.write("SELFTEST OK\nBPM %.2f Takt %d/4 Schlag1 %.3f\nSegmente %d, Export %dx%d %.1fs\n" % (
             app.song["bpm"], app.song["bar"], app.song["offset"], len(app.segs), info["width"], info["height"], info["duration"]))
@@ -3185,6 +4208,7 @@ def run(selftest_out=None, shot=None, quit_after_start=False, root=None):
             root.destroy()
         return code
     try:
+        root.after(400, app.restore_autosave)           # nach einem Absturz: letzte Sicherung anbieten
         root.mainloop()
     finally:
         app.audio.stop()

@@ -283,6 +283,26 @@ class TestExport(unittest.TestCase):
         self.assertEqual(white(low[2]), 0)                                      # 0.2 s: noch kein Text
         self.assertGreater(white(low[15]), 50)                                  # 1.5 s: Text da
 
+    def test_export_mit_spuren_und_effekten(self):
+        """Overlay-Spur (Bild-in-Bild), Beat-Effekt auf Bass-Hit und Textposition kommen im exportierten Video an."""
+        import effects as fx
+        segs = [cp.Seg(start=0, length=4, clip=0),
+                cp.Seg(start=0, length=4, clip=1, track=1, scale=0.25, px=0.85, py=0.2),
+                cp.Seg(start=4, length=2, clip=0, fx=[fx.make_fx("strobe", 1.0, "bass")]),
+                cp.Seg(kind="text", start=0, length=6, text="OBEN", size=20, anim_in="none", anim_out="none", tx=0.2, ty=0.8)]
+        out = os.path.join(self.d, "m.mp4")
+        cp.export_project(segs, self.clips, 120.0, (320, 180), 10, out, onsets=[4.0], bar_beats=4.0)
+        fr = self.frames(out)
+        self.assertEqual(len(fr), 30)                                           # 6 Beats @ 120 BPM, 10 fps
+        self.assertGreater(fr[5, 36, 272, 2], 200)                              # PiP (blau) oben rechts
+        self.assertLess(fr[5, 36, 272, 0], 60)
+        self.assertGreater(fr[5, 140, 10, 0], 200)                              # sonst rotes Hintergrundbild
+        self.assertLess(fr[20 + 0, 90, 160].max(), 140)                         # 2.0 s: Bass-Hit-Strobe dunkelt das Bild ab
+        self.assertGreater(fr[28, 90, 160, 0], fr[20, 90, 160, 0] + 60)         # ... und klingt wieder ab
+        white = lambda a: int(((a[..., 0] > 200) & (a[..., 1] > 200) & (a[..., 2] > 200)).sum())
+        self.assertGreater(white(fr[2][110:170, 20:110]), 30)                   # Text links unten (tx=0.2, ty=0.8)
+        self.assertEqual(white(fr[2][110:170, 200:300]), 0)
+
     def test_export_leaves_no_temp_files_behind(self):
         """Regression (Windows): Zwischendateien duerfen nach dem Export nicht liegenbleiben."""
         before = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("rl_export_")}
