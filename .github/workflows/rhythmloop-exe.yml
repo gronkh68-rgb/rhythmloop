@@ -22,6 +22,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -44,8 +45,15 @@ jobs:
       - name: EXE bauen
         run: pyinstaller --noconfirm --clean rhythmloop.spec
 
-      - name: "Rauchtest der fertigen EXE (nutzt das eingebaute ffmpeg)"
-        run: python smoke_exe.py dist/RhythmLoop.exe "$RHYTHMLOOP_FFMPEG_SRC"
+      - name: "Selbsttest der fertigen EXE (echtes Fenster, eingebautes ffmpeg)"
+        shell: pwsh
+        working-directory: .
+        timeout-minutes: 10
+        run: |
+          $p = Start-Process -FilePath "dist\RhythmLoop.exe" -ArgumentList "--selftest","selftest.txt" -Wait -PassThru
+          if (Test-Path selftest.txt) { Get-Content selftest.txt } else { Write-Host "keine Ausgabedatei" }
+          if ($p.ExitCode -ne 0) { throw "Selbsttest fehlgeschlagen (Exit $($p.ExitCode))" }
+          if (-not (Select-String -Path selftest.txt -Pattern "SELFTEST OK" -Quiet)) { throw "kein OK im Selbsttest" }
 
       - name: ZIP + Pruefsumme
         run: |
@@ -53,12 +61,14 @@ jobs:
           cat > pkg/LIESMICH.txt <<'TXT'
           RhythmLoop - Braindance-Editor fuer Rhythmus-Videos
 
-          Start: RhythmLoop.exe doppelklicken. Es oeffnet sich ein Konsolenfenster und der Browser.
-          Beenden: Konsolenfenster schliessen.
+          Start: RhythmLoop.exe doppelklicken. Es oeffnet sich ein eigenes Programmfenster (kein Browser).
+          Lied laden, Clips hinzufuegen, im Fenster einstellen - alles wirkt sofort in der Vorschau.
+          Erst "Exportieren" schreibt Dateien.
 
           Windows meldet beim ersten Start evtl. "Unbekannter Herausgeber" (SmartScreen), weil die
           Datei nicht signiert ist: "Weitere Informationen" -> "Trotzdem ausfuehren".
           Alles laeuft lokal auf deinem Rechner, es werden keine Dateien hochgeladen.
+          Bei Problemen: %TEMP%\rhythmloop.log
 
           Enthaelt FFmpeg (GPL, https://ffmpeg.org) ueber das Python-Paket imageio-ffmpeg.
           TXT

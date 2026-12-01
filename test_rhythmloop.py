@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -181,6 +182,144 @@ class T(unittest.TestCase):
         self.assertEqual(len(w), 200)
         self.assertAlmostEqual(max(w), 1.0, places=2)
         self.assertTrue(sum(1 for v in w if v > 0.3) >= 10)  # Klicks sichtbar
+
+    # ---- ClipPlan: gemeinsame Logik von Vorschau und Export
+    def test_clipplan_basics(self):
+        hits = [{"frame": 0, "strength": 1.0}]
+        p = rl.ClipPlan(20, hits, 2)
+        self.assertEqual(p.frame_at(0), 0)                       # Treffer auf Beat 0
+        self.assertEqual(p.frame_at(1), 10)                      # Loopmitte nach 1 von 2 Beats
+        self.assertEqual(p.frame_at(2), p.frame_at(0))           # periodisch
+        self.assertEqual(p.hit_beats(), [0])
+        two = rl.ClipPlan(24, [{"frame": 0, "strength": 1}, {"frame": 12, "strength": 1}], 2)
+        self.assertTrue(two.snapped)
+        self.assertEqual((two.frame_at(0), two.frame_at(1)), (0, 12))  # beide Treffer auf eigenen Beats
+        self.assertEqual(two.hit_beats(), [0, 1])
+
+    def test_clipplan_reverse_shift_anchor_pingpong(self):
+        hits = [{"frame": 0, "strength": 1.0}]
+        fwd = rl.ClipPlan(20, hits, 1)
+        rev = rl.ClipPlan(20, hits, 1, reverse=True)
+        self.assertEqual(rev.frame_at(0), fwd.frame_at(0))
+        self.assertEqual(rev.frame_at(0.25), fwd.frame_at(0.75))  # rueckwaerts = gespiegelte Phase
+        sh = rl.ClipPlan(20, hits, 1, shift=0.25)
+        self.assertEqual(sh.frame_at(0.25), fwd.frame_at(0.0))    # Clip um 1/4 Beat nach hinten verschoben
+        anc = rl.ClipPlan(20, hits, 1, anchor=5)
+        self.assertEqual(anc.frame_at(0), 5)                      # manueller Anker liegt auf Beat 0
+        pp = rl.ClipPlan(20, hits, 2, pingpong=True)
+        seq = [pp.frame_at(b / 4) for b in range(8)]              # ein Zyklus = 2 Beats
+        self.assertEqual(seq[0], 0)
+        self.assertTrue(max(seq) >= 15)                           # laeuft bis nahe zum Ende des Loops ...
+        self.assertTrue(seq[-1] < seq[len(seq) // 2])             # ... und danach wieder zurueck
+
+    def test_render_uses_plan_reverse_and_shift(self):
+        save_gif(slide_frames(), self.p("g.gif"))
+        a = rl.render(self.p("g.gif"), self.p("g_fwd.mp4"), 120, beats_per_loop=2, total_beats=4, fps=30, snap=False)
+        b = rl.render(self.p("g.gif"), self.p("g_rev.mp4"), 120, beats_per_loop=2, total_beats=4, fps=30, snap=False, reverse=True)
+        fa = rl.read_frames(a["out"], 30, 32, 32, gray=True).reshape(a["frames"], -1).astype(float)
+        fb = rl.read_frames(b["out"], 30, 32, 32, gray=True).reshape(b["frames"], -1).astype(float)
+        self.assertGreater(np.abs(fa[10] - fb[10]).mean(), 3.0)   # rueckwaerts sieht in der Mitte anders aus
+        self.assertLess(np.abs(fa[0] - fb[0]).mean(), 3.0)        # Anfang (Anker) ist gleich
+
+    def test_subprocess_safe_for_windowed_exe(self):
+        """Fenster-EXE: jeder Unterprozess braucht stdin=DEVNULL (sonst 'handle is invalid'), kein Konsolenfenster."""
+        import unittest.mock as um
+        seen = []
+
+        def fake(cmd, **kw):
+            seen.append(kw)
+            return um.Mock(stdout=b"", stderr=b"Duration: 00:00:01.00, Stream #0:0: Video: gif, 64x64, 25 fps")
+        with um.patch.object(rl.subprocess, "run", fake):
+            rl._run(["ffmpeg", "-version"])
+            rl._ffmpeg_info("x.gif")
+        for kw in seen:
+            self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
+            if os.name == "nt":
+                self.assertEqual(kw.get("creationflags"), 0x08000000)
+        self.assertEqual(len(seen), 2)
+
+
+class TestAudio(unittest.TestCase):
+    """Audio-Logik mit Attrappe fuer winsound (laeuft auf jedem System)."""
+
+    class FakeWS:
+        SND_PURGE, SND_FILENAME, SND_ASYNC, SND_MEMORY = 0x40, 0x20000, 1, 4
+
+        def __init__(self, fail=False):
+            self.calls, self.fail = [], fail
+
+        def PlaySound(self, sound, flags):
+            if self.fail and sound is not None:
+                raise RuntimeError("Failed to play sound")
+            if sound is not None and flags & self.SND_MEMORY and flags & self.SND_ASYNC:
+                raise RuntimeError("winsound: Speicher + async nicht moeglich")  # echtes Verhalten
+            self.calls.append((sound, flags))
+
+    def _audio(self, ws):
+        import gui
+        a = gui.Audio(ws)
+        a.pcm = (np.arange(gui.RATE * 4 * 3, dtype=np.int64) % 251).astype(np.uint8).tobytes()  # 3 s Stereo
+        return a, gui
+
+    def test_play_from_position_uses_valid_wav_file(self):
+        ws = self.FakeWS()
+        a, gui = self._audio(ws)
+        self.assertTrue(a.play(1.0))
+        path, flags = ws.calls[-1]
+        self.assertTrue(isinstance(path, str) and flags & ws.SND_FILENAME and flags & ws.SND_ASYNC)
+        self.assertFalse(flags & ws.SND_MEMORY)                    # nie Speicher + async
+        import wave as wv
+        with wv.open(path, "rb") as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (2, 2, gui.RATE))
+            self.assertEqual(w.getnframes(), gui.RATE * 2)         # ab 1,0 s bleiben 2,0 s
+            first = w.readframes(1)
+        self.assertEqual(first, a.pcm[gui.RATE * 4:gui.RATE * 4 + 4])  # beginnt genau bei 1,0 s
+
+    def test_alternating_files_and_end_of_song(self):
+        ws = self.FakeWS()
+        a, _ = self._audio(ws)
+        a.play(0.0)
+        p1 = ws.calls[-1][0]
+        a.play(0.5)
+        self.assertNotEqual(p1, ws.calls[-1][0])                  # abwechselnd, laufende Datei bleibt unberuehrt
+        self.assertFalse(a.play(99.0))                            # hinter dem Ende: nichts abspielen
+
+    def test_no_audio_device_does_not_crash(self):
+        a, _ = self._audio(self.FakeWS(fail=True))
+        self.assertFalse(a.play(0.0))
+        self.assertTrue(a.failed)
+        a.stop()                                                   # darf nicht werfen
+        self.assertFalse(a.play(0.0))                              # merkt sich den Fehler
+
+    def test_no_winsound_is_silent_noop(self):
+        import gui
+        a = gui.Audio(None)
+        self.assertFalse(a.available)
+        self.assertFalse(a.play(0.0))
+        a.stop()
+
+
+class TestGui(unittest.TestCase):
+    def test_helpers(self):
+        import gui
+        self.assertEqual(gui.fmt_time(75.5), "01:15.50")
+        self.assertEqual(gui.mix("#000000", "#ffffff", 0.5), "#7f7f7f")
+        fr = np.full((4, 4, 3), 200, np.uint8)
+        self.assertEqual(gui.tint(fr, "vis").tolist(), fr.tolist())
+        self.assertEqual(gui.tint(fr, "thermal").shape, (4, 4, 3))
+        self.assertEqual(int(gui.tint(fr, "audio")[0, 0, 0]), 0)    # Audio-Modus: kein Rotanteil
+        self.assertEqual(len(gui.wav_header(100)), 44)
+
+    @unittest.skipUnless(os.environ.get("DISPLAY") or sys.platform in ("win32", "darwin"), "kein Display")
+    def test_window_selftest(self):
+        """Startet das echte Fenster: laden, abspielen, live bearbeiten, Seitenverhaeltnis, Export."""
+        import gui
+        out = os.path.join(tempfile.mkdtemp(), "st.txt")
+        code = gui.run(out)
+        with open(out, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertEqual(code, 0, text)
+        self.assertTrue(text.startswith("SELFTEST OK"), text)
 
 
 if __name__ == "__main__":

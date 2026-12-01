@@ -28,6 +28,11 @@ ANALYSIS_MAX_FRAMES = 1500  # laengere Clips werden fuer die Analyse gekappt
 
 # --------------------------------------------------------------------------- ffmpeg
 
+# Fenster-EXE (ohne Konsole): Unterprozesse brauchen ein explizites stdin/stdout (sonst "The handle is invalid")
+# und duerfen kein Konsolenfenster aufblitzen lassen.
+_NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}  # CREATE_NO_WINDOW
+
+
 def _ffmpeg():
     """ffmpeg aus RHYTHMLOOP_FFMPEG (gebuendelt in der .exe), sonst aus dem PATH."""
     p = os.environ.get("RHYTHMLOOP_FFMPEG")
@@ -38,7 +43,7 @@ def _run(cmd, **kw):
     if cmd[0] == "ffmpeg":
         cmd = [_ffmpeg()] + list(cmd[1:])
     try:
-        return subprocess.run(cmd, check=True, capture_output=True, **kw)
+        return subprocess.run(cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL, **_NOWIN, **kw)
     except FileNotFoundError:
         raise SystemExit("ffmpeg nicht gefunden - bitte installieren.")
     except subprocess.CalledProcessError as e:
@@ -56,7 +61,7 @@ def _rate(s):
 def _ffmpeg_info(path):
     """stderr von `ffmpeg -i` (gibt Exit-Code 1, weil keine Ausgabe angegeben ist - gewollt)."""
     try:
-        r = subprocess.run([_ffmpeg(), "-hide_banner", "-i", path], capture_output=True)
+        r = subprocess.run([_ffmpeg(), "-hide_banner", "-i", path], capture_output=True, stdin=subprocess.DEVNULL, **_NOWIN)
     except FileNotFoundError:
         raise SystemExit("ffmpeg nicht gefunden - bitte installieren.")
     return r.stderr.decode("utf-8", "replace")
@@ -284,6 +289,43 @@ def build_warp(L, hits, beats_per_loop, anchor=None, snap=True):
     return a, xs, ys
 
 
+class ClipPlan:
+    """Beat-Position -> Loop-Frame. Wird von Vorschau UND Export benutzt (beides zeigt dasselbe).
+
+    L          Anzahl Frames des Loops
+    hits       Treffer aus analyze()
+    bpl        Beats pro Loop
+    anchor     Frame, der auf die Beat-Zaehlzeit 0 faellt (None = staerkster Treffer)
+    snap       mehrere Treffer einzeln auf ihre Beats ziehen
+    pingpong   vor und zurueck
+    reverse    rueckwaerts
+    shift      Versatz des Clips gegen das Raster in Beats (z. B. 0.25 = Viertelbeat spaeter)
+    """
+
+    def __init__(self, L, hits, bpl, anchor=None, snap=True, pingpong=False, reverse=False, shift=0.0):
+        self.L, self.bpl, self.reverse, self.shift = L, max(1, int(bpl)), bool(reverse), float(shift)
+        a, xs, ys = build_warp(L, hits, self.bpl, anchor, snap)
+        self.anchor = a
+        self.order = [(a + i) % L for i in range(L)]  # Frame-Indizes, Anker zuerst
+        if pingpong and L >= 3:
+            self.order += self.order[-2:0:-1]
+            xs, ys = [0.0, 1.0], [0.0, float(len(self.order))]
+        self.xs, self.ys = xs, ys
+        self.snapped = len(xs) > 2  # jeder Treffer liegt auf einem eigenen Beat
+
+    def phase(self, beat):
+        p = ((beat - self.shift) / self.bpl) % 1.0
+        return (1.0 - p) % 1.0 if self.reverse else p
+
+    def frame_at(self, beat):
+        i = min(int(np.interp(self.phase(beat), self.xs, self.ys)), len(self.order) - 1)
+        return self.order[i]
+
+    def hit_beats(self):
+        """Beats innerhalb des Loops, auf denen ein Treffer liegt (fuer die Timeline)."""
+        return list(range(self.bpl)) if self.snapped else [0]
+
+
 ASPECTS = {"orig": None, "16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1), "4:5": (4, 5)}
 
 
@@ -309,7 +351,8 @@ def _target(src_w, src_h, max_width, aspect="orig", fit="cover"):
 
 def render(path, out, bpm, beats_per_loop=None, total_beats=None, anchor=None, fps=None,
            max_width=640, audio=None, audio_offset=0.0, snap=True, analysis=None,
-           aspect="orig", fit="cover", pingpong=False, fade=0.0):
+           aspect="orig", fit="cover", pingpong=False, fade=0.0, reverse=False, shift=0.0,
+           progress=None):
     ana = analysis or analyze(path)
     L, s = ana["loop"]["length"], ana["loop"]["start"]
     bpl = beats_per_loop or ana["suggested_beats_per_loop"]
@@ -319,12 +362,7 @@ def render(path, out, bpm, beats_per_loop=None, total_beats=None, anchor=None, f
     w, h, vf = _target(ana["width"], ana["height"], max_width, aspect, fit)
     frames = read_frames(path, ana["fps"], w, h, max_frames=s + L, vf_scale=vf)[s:s + L]
     L = len(frames)
-    a, xs, ys = build_warp(L, ana["hits"], bpl, anchor, snap)
-    frames = np.roll(frames, -a, axis=0)
-    if pingpong and L >= 3:  # vor und zurueck (Boomerang): ein Zyklus = beats_per_loop Beats
-        frames = np.concatenate([frames, frames[-2:0:-1]])
-        L = len(frames)
-        xs, ys = [0.0, 1.0], [0.0, float(L)]
+    plan = ClipPlan(L, ana["hits"], bpl, anchor, snap, pingpong, reverse, shift)
     blobs = [f.tobytes() for f in frames]
 
     if total_beats is None:
@@ -349,12 +387,12 @@ def render(path, out, bpm, beats_per_loop=None, total_beats=None, anchor=None, f
     else:
         cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-movflags", "+faststart"]
     cmd.append(out)
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, **_NOWIN)
     try:
         for k in range(n_out):
-            phase = ((k / fps) * bpm / 60.0 / bpl) % 1.0
-            src = min(int(np.interp(phase, xs, ys)), L - 1)
-            blob = blobs[src]
+            blob = blobs[plan.frame_at((k / fps) * bpm / 60.0)]
+            if progress and k % 15 == 0:
+                progress(k, n_out)
             if fade:  # Ein-/Ausblenden nur an den Raendern rechnen
                 f = min(1.0, (k / fps) / fade, (dur - k / fps) / fade)
                 if f < 1.0:
@@ -370,9 +408,13 @@ def render(path, out, bpm, beats_per_loop=None, total_beats=None, anchor=None, f
         err = p.stderr.read().decode("utf-8", "replace")
         p.stderr.close()
         raise SystemExit("ffmpeg-Fehler:\n" + err[-800:])
-    snapped = len(xs) > 2  # jeder Treffer liegt auf einem eigenen Beat
+    except BaseException:  # z. B. Abbruch/Fehler im Fortschritts-Callback: ffmpeg nicht haengen lassen
+        p.kill()
+        p.wait()
+        p.stderr.close()
+        raise
     return {"out": out, "bpm": bpm, "beats_per_loop": bpl, "total_beats": total_beats,
-            "hit_beats": list(range(bpl)) if snapped else [0],
+            "hit_beats": plan.hit_beats(),
             "aspect": aspect, "pingpong": bool(pingpong), "fade": fade, "frames": n_out, "fps": fps, "duration": round(n_out / fps, 3), "size": [w, h]}
 
 
@@ -419,6 +461,8 @@ def _style_args(p):
     p.add_argument("--aspect", choices=list(ASPECTS), default="orig", help="Seitenverhaeltnis (9:16 = Reels/TikTok)")
     p.add_argument("--fit", choices=["cover", "contain"], default="cover", help="cover = zuschneiden, contain = Balken")
     p.add_argument("--pingpong", action="store_true", help="vor und zurueck (Boomerang)")
+    p.add_argument("--reverse", action="store_true", help="rueckwaerts")
+    p.add_argument("--shift", type=float, default=0.0, help="Versatz des Clips gegen das Raster in Beats")
     p.add_argument("--fade", type=float, default=0.0, help="Ein-/Ausblenden in Sekunden (Bild und Ton)")
 
 
@@ -479,7 +523,8 @@ def main(argv=None):
             bpm = float(a.bpm)
         res = render(a.input, a.out, bpm, a.beats_per_loop, a.beats, a.anchor, a.fps,
                      a.max_width, a.audio, off or 0.0, not a.no_snap,
-                     aspect=a.aspect, fit=a.fit, pingpong=a.pingpong, fade=a.fade)
+                     aspect=a.aspect, fit=a.fit, pingpong=a.pingpong, fade=a.fade,
+                     reverse=a.reverse, shift=a.shift)
         print(json.dumps(res))
 
 

@@ -10,13 +10,13 @@ if not ffmpeg_src or not os.path.exists(ffmpeg_src):
 a = Analysis(
     ["app.py"],
     pathex=["."],
-    datas=[("index.html", "."), (ffmpeg_src, ".")],
-    excludes=["tkinter", "matplotlib", "scipy", "pandas", "PIL", "IPython", "pytest"],
+    datas=[(ffmpeg_src, ".")],
+    excludes=["matplotlib", "scipy", "pandas", "PIL", "IPython", "pytest"],
 )
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, a.binaries, a.datas, [],
     name="RhythmLoop",
-    console=True,   # Konsolenfenster zeigt die Adresse und beendet das Programm beim Schliessen
+    console=False,  # Fenster-Programm ohne Konsole (Fehler: %TEMP%\\rhythmloop.log und Statusleiste)
     upx=False,      # UPX loest haeufiger Virenscanner-Fehlalarme aus
 )
