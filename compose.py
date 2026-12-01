@@ -15,6 +15,7 @@ Modell:
 """
 import math
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass, asdict, fields
@@ -64,6 +65,8 @@ class Seg:
     anim_in: str = "fade"
     anim_out: str = "fade"
     anim_beats: float = 0.5
+    audio: bool = False             # Ton des Videos mitspielen (Originalgeschwindigkeit, wiederholt sich im Segment)
+    volume: float = 1.0             # Lautstaerke des Video-Tons (0 .. 2)
 
     @property
     def end(self):
@@ -105,9 +108,11 @@ class Seg:
                 v = num(v, 0.0, 64.0, df)
             elif f.name == "size":
                 v = num(v, 1.0, 50.0, df)
+            elif f.name == "volume":
+                v = num(v, 0.0, 2.0, df)
             elif f.name == "clip":
                 v = int(v) if isinstance(v, int) and not isinstance(v, bool) else df
-            elif f.name in ("restart", "box"):
+            elif f.name in ("restart", "box", "audio"):
                 v = bool(v)
             elif f.name == "color":
                 v = v if isinstance(v, str) and len(v) == 7 and v.startswith("#") else df
@@ -365,6 +370,117 @@ class Composer:
         return frame
 
 
+# ----------------------------------------------------------------------------------------------- Ton
+RATE = 44100
+
+
+def _is_mono(path):
+    m = re.search(r"Audio:[^\n]*", rl._ffmpeg_info(path))
+    return bool(m and re.search(r"\bmono\b|\b1 channels\b", m.group(0)))
+
+
+def decode_pcm(path, start=0.0, dur=None):
+    """Audio einer Datei als float32 (n, 2), 44,1 kHz Stereo. start/dur in Sekunden.
+
+    Mono wird ohne Pegelverlust auf beide Kanaele gelegt (ffmpegs Standard-Umrechnung senkt um 3 dB - dann klaenge
+    ein Mono-Lied bei 99 % leiser als bei 100 %, weil dort die Datei unveraendert durchgereicht wird).
+    """
+    cmd = ["ffmpeg", "-v", "error"]
+    if start:
+        cmd += ["-ss", "%.3f" % max(0.0, start)]
+    if dur:
+        cmd += ["-t", "%.3f" % dur]
+    cmd += ["-i", path, "-vn"]
+    if _is_mono(path):
+        cmd += ["-af", "pan=stereo|c0=c0|c1=c0"]
+    raw = rl._run(cmd + ["-ac", "2", "-ar", str(RATE), "-f", "s16le", "-"]).stdout
+    raw = raw[:len(raw) // 4 * 4]
+    return np.frombuffer(raw, np.int16).reshape(-1, 2).astype(np.float32) / 32768.0
+
+
+def clip_has_audio(clip):
+    return bool(getattr(clip, "ana", None) and clip.ana.get("has_audio"))
+
+
+def clip_audio_loop(clip, cache=None):
+    """Ton des Loop-Bereichs eines Clips (float32 (n, 2)) oder None, wenn die Quelle keinen Ton hat."""
+    if not clip_has_audio(clip):
+        return None
+    a = clip.ana
+    fps = a["fps"]
+    start, dur = a["loop"]["start"] / fps, a["loop"]["length"] / fps
+    key = (clip.path, round(start, 3), round(dur, 3))
+    if cache is not None and key in cache:
+        return cache[key]
+    pcm = decode_pcm(clip.path, start, dur)
+    if cache is not None:
+        cache[key] = pcm
+    return pcm
+
+
+def limit(mix, block=441, reach=3):
+    """Begrenzer gegen Uebersteuerung: senkt NUR dort ab, wo es zu laut wird (je 10-ms-Block, +-30 ms Umgebung,
+    weich ueberblendet). Alles andere bleibt unveraendert - das Lied wird also nicht ueberall leiser, nur weil
+    irgendwo ein Video-Ton dazukommt. Garantie: Ergebnis <= 1.0.
+    """
+    if not len(mix) or float(np.abs(mix).max()) <= 1.0:
+        return mix
+    n = len(mix)
+    nb = (n + block - 1) // block
+    pad = np.zeros((nb * block, 2), np.float32)
+    pad[:n] = mix
+    g = np.minimum(1.0, 1.0 / np.maximum(np.abs(pad).reshape(nb, block, 2).max(axis=(1, 2)), 1e-9))
+    gs = g.copy()
+    for k in range(1, reach + 1):                         # Absenkung auf die Nachbarbloecke ausdehnen
+        gs[k:] = np.minimum(gs[k:], g[:-k])
+        gs[:-k] = np.minimum(gs[:-k], g[k:])
+    gain = np.interp(np.arange(n), (np.arange(nb) + 0.5) * block, gs).astype(np.float32)
+    return mix * gain[:, None]
+
+
+def build_mix(duration, song, song_vol, spb, segs, clips, cache=None):
+    """Gesamte Tonspur des Projekts (float32 (n, 2), 44,1 kHz) fuer `duration` Sekunden.
+
+    song:     float32 (n, 2) ab Schlag 1 (Zeitleisten-Null) oder None
+    song_vol: Lautstaerke des Liedes (1.0 = unveraendert)
+    Video-Ton: je Segment mit audio=True, ab Segmentanfang in Originalgeschwindigkeit; ist das Segment laenger als
+    der Loop-Bereich des Clips, wiederholt er sich. Ein-/Ausblenden des Segments wirkt auch auf seinen Ton.
+    Die Vorschau und der Export benutzen diese eine Funktion - sie klingen identisch.
+    Uebersteuerung: Ueberschreitet die Summe 1.0, senkt `limit` nur an diesen Stellen ab (kein Clipping).
+    """
+    n = max(0, int(round(duration * RATE)))
+    mix = np.zeros((n, 2), np.float32)
+    if song is not None and song_vol > 0 and n:
+        m = min(n, len(song))
+        mix[:m] += song[:m] * float(song_vol)
+    for s in segs:
+        if s.kind != "clip" or not s.audio or s.volume <= 0 or not 0 <= s.clip < len(clips):
+            continue
+        src = clip_audio_loop(clips[s.clip], cache)
+        if src is None or len(src) == 0:
+            continue
+        i0, i1 = int(round(s.start * spb * RATE)), min(n, int(round(s.end * spb * RATE)))
+        if i0 >= n or i1 <= i0:
+            continue
+        need = i1 - i0
+        a = np.tile(src, (int(math.ceil(need / len(src))), 1))[:need] * float(s.volume)
+        env = np.ones(need, np.float32)
+        ramp_in = min(need, max(int(s.fade_in * spb * RATE), int(0.005 * RATE)))       # mind. 5 ms gegen Knacken
+        ramp_out = min(need, max(int(s.fade_out * spb * RATE), int(0.005 * RATE)))
+        env[:ramp_in] = np.linspace(0.0, 1.0, ramp_in, dtype=np.float32)
+        env[need - ramp_out:] *= np.linspace(1.0, 0.0, ramp_out, dtype=np.float32)
+        mix[i0:i1] += a * env[:, None]
+    return limit(mix)
+
+
+def write_wav(path, mix):
+    """float32 (n, 2) als 16-Bit-Stereo-WAV schreiben."""
+    import wave
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2), w.setsampwidth(2), w.setframerate(RATE)
+        w.writeframes((np.clip(mix, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes())
+
+
 # ----------------------------------------------------------------------------------------------- Export
 class ExportProvider:
     """Clip-Bilder in Exportaufloesung von der Festplatte (einzeln gelesen) - kein RAM-Limit bei 1080p und mehr."""
@@ -398,12 +514,13 @@ class ExportProvider:
 
 
 def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.0, clocks=None, fade=0.0,
-                   until_song=False, progress=None):
+                   until_song=False, progress=None, song_volume=1.0):
     """Gesamtes Projekt als EIN Video (MP4 oder GIF) schreiben.
 
     clips: Objekte mit .path, .ana, .plan (ClipPlan); clocks: {clip_index: BassClock} fuer Bass-Bezug.
     Dauer: Ende des letzten Segments (until_song: mindestens bis zum Liedende).
-    Rueckgabe: Infos zum Ergebnis.
+    Ton: Lied (mit song_volume) + Video-Ton der Segmente mit audio=True, gemischt mit build_mix (wie in der Vorschau).
+    GIF hat keinen Ton. Rueckgabe: Infos zum Ergebnis.
     """
     spb = 60.0 / bpm
     with tempfile.TemporaryDirectory(prefix="rl_export_", ignore_cleanup_errors=True) as tmp:
@@ -416,6 +533,18 @@ def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.
             if dur <= 0:
                 raise SystemExit("Die Zeitleiste ist leer - zuerst Segmente anlegen.")
             n_out = max(1, int(round(dur * fps)))
+            if out.lower().endswith(".gif"):
+                audio = None
+            else:
+                clip_audio = any(s.audio and s.volume > 0 and 0 <= s.clip < len(clips) and clip_has_audio(clips[s.clip])
+                                 for s in comp.vsegs)
+                if audio and song_volume <= 0 and not clip_audio:
+                    audio = None                                                         # stumm: gar keine Tonspur
+                elif clip_audio or (audio and abs(song_volume - 1.0) > 1e-6):
+                    song = decode_pcm(audio, audio_offset, dur) if audio else None        # ab Schlag 1
+                    wav = os.path.join(tmp, "mix.wav")
+                    write_wav(wav, build_mix(dur, song, song_volume, spb, segs, clips))
+                    audio, audio_offset = wav, 0.0
 
             def gen():
                 for k in range(n_out):

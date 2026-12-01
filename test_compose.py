@@ -313,5 +313,155 @@ class TestExport(unittest.TestCase):
         self.assertGreater(os.path.getsize(out), 100)
 
 
+def rms(a):
+    return float(np.sqrt(np.mean(np.square(a)))) if len(a) else 0.0
+
+
+class TestAudioMix(unittest.TestCase):
+    """Lautstaerke des Liedes und Ton der Videos: eine gemeinsame Mischung fuer Vorschau und Export."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = tempfile.mkdtemp()
+        mk = lambda name, args: subprocess.run([rl._ffmpeg(), "-v", "error", "-y"] + args + [os.path.join(cls.d, name)], check=True)  # noqa: E731
+        vid = ["-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=1"]
+        mk("ton.mp4", vid + ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1", "-shortest",
+                              "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        mk("stumm.mp4", vid + ["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        mk("farbe.gif", ["-f", "lavfi", "-i", "color=c=red:s=64x64:r=25:d=1"])
+        cls.clips = []
+        for name in ("ton.mp4", "stumm.mp4", "farbe.gif"):
+            p = os.path.join(cls.d, name)
+            ana = rl.analyze(p)
+            cls.clips.append(types.SimpleNamespace(path=p, ana=ana, plan=rl.ClipPlan(ana["loop"]["length"], ana["hits"], 1)))
+        cls.song = os.path.join(cls.d, "song.wav")
+        with wave.open(cls.song, "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(22050)
+            w.writeframes((np.sin(np.arange(22050 * 8) * 0.03) * 12000).astype(np.int16).tobytes())
+
+    SPB = 0.5     # 120 BPM
+
+    def seg(self, start, length, **kw):
+        return cp.Seg(kind="clip", clip=kw.pop("clip", 0), start=start, length=length, **kw)
+
+    def at(self, mix, t0, t1):
+        return mix[int(t0 * cp.RATE):int(t1 * cp.RATE)]
+
+    def test_audio_detection(self):
+        self.assertTrue(self.clips[0].ana["has_audio"])             # Video mit Ton
+        self.assertFalse(self.clips[1].ana["has_audio"])            # Video ohne Ton
+        self.assertFalse(self.clips[2].ana["has_audio"])            # GIF
+
+    def test_mono_song_keeps_its_level(self):
+        """Mono-Quellen: kein stiller -3-dB-Verlust bei der Umwandlung auf Stereo (sonst Pegelsprung bei 99 % vs 100 %)."""
+        pcm = cp.decode_pcm(self.song, 0.5, 2.0)
+        ref = rl._decode_mono(self.song, 22050)[int(0.5 * 22050):int(2.5 * 22050)]
+        self.assertAlmostEqual(rms(pcm[:, 0]), rms(ref), delta=0.01)
+        self.assertTrue(np.allclose(pcm[:, 0], pcm[:, 1]))
+
+    def test_song_volume(self):
+        song = np.full((cp.RATE * 2, 2), 0.5, np.float32)
+        for vol, want in ((1.0, 0.5), (0.5, 0.25), (0.0, 0.0), (1.5, 0.75)):
+            m = cp.build_mix(2.0, song, vol, self.SPB, [], self.clips)
+            self.assertAlmostEqual(float(m[1000, 0]), want, places=4, msg=vol)
+        self.assertEqual(cp.build_mix(1.0, None, 1.0, self.SPB, [], self.clips).max(), 0.0)   # ohne Lied: Stille
+
+    def test_clip_audio_placement_volume_and_default_off(self):
+        segs = [self.seg(2, 2, audio=True)]                          # Beat 2..4 = 1.0..2.0 s
+        m = cp.build_mix(3.0, None, 1.0, self.SPB, segs, self.clips)
+        self.assertEqual(rms(self.at(m, 0.0, 0.95)), 0.0)            # davor still
+        inside = rms(self.at(m, 1.05, 1.95))
+        self.assertGreater(inside, 0.05)                             # Sinus hoerbar (lavfi-sine ~ -18 dBFS)
+        self.assertEqual(rms(self.at(m, 2.05, 3.0)), 0.0)            # danach still
+        half = cp.build_mix(3.0, None, 1.0, self.SPB, [self.seg(2, 2, audio=True, volume=0.5)], self.clips)
+        self.assertAlmostEqual(rms(self.at(half, 1.05, 1.95)) / inside, 0.5, delta=0.03)
+        off = cp.build_mix(3.0, None, 1.0, self.SPB, [self.seg(2, 2, audio=False)], self.clips)
+        self.assertEqual(float(np.abs(off).max()), 0.0)              # Standard: Video-Ton aus
+        mute = cp.build_mix(3.0, None, 1.0, self.SPB, [self.seg(2, 2, audio=True, volume=0.0)], self.clips)
+        self.assertEqual(float(np.abs(mute).max()), 0.0)
+
+    def test_clip_audio_repeats_to_fill_longer_segment(self):
+        m = cp.build_mix(5.0, None, 1.0, self.SPB, [self.seg(0, 8, audio=True)], self.clips)   # 4 s, Quelle nur 1 s
+        for a, b in ((0.1, 0.9), (1.1, 1.9), (3.1, 3.9)):
+            self.assertGreater(rms(self.at(m, a, b)), 0.05, (a, b))
+        self.assertEqual(rms(self.at(m, 4.05, 5.0)), 0.0)
+
+    def test_segment_fades_shape_the_audio(self):
+        m = cp.build_mix(5.0, None, 1.0, self.SPB, [self.seg(0, 8, audio=True, fade_in=2, fade_out=2)], self.clips)   # 1 s Rampen
+        self.assertLess(rms(self.at(m, 0.0, 0.2)), 0.4 * rms(self.at(m, 1.5, 2.5)))               # Einblenden
+        self.assertLess(rms(self.at(m, 3.8, 4.0)), 0.4 * rms(self.at(m, 1.5, 2.5)))               # Ausblenden
+        self.assertLess(abs(float(m[0, 0])), 0.01)                                                # kein Knacken am Anfang
+
+    def test_sources_without_audio_are_skipped(self):
+        segs = [self.seg(0, 4, clip=1, audio=True), self.seg(4, 4, clip=2, audio=True), self.seg(8, 2, clip=9, audio=True)]
+        m = cp.build_mix(6.0, None, 1.0, self.SPB, segs, self.clips)          # stumm.mp4, GIF, ungueltiger Index
+        self.assertEqual(float(np.abs(m).max()), 0.0)
+
+    def test_no_clipping_when_sum_gets_too_loud(self):
+        song = np.full((cp.RATE * 3, 2), 0.95, np.float32)
+        m = cp.build_mix(3.0, song, 1.0, self.SPB, [self.seg(0, 6, audio=True, volume=2.0)], self.clips)
+        self.assertLessEqual(float(np.abs(m).max()), 1.0 + 1e-6)              # leiser statt Verzerrung
+        self.assertGreater(float(np.abs(m).max()), 0.9)
+
+    def test_limiter_acts_locally_not_everywhere(self):
+        """Video-Ton darf das Lied nicht ueberall leiser machen, nur dort, wo es zu laut wuerde."""
+        song = np.full((cp.RATE * 5, 2), 0.95, np.float32)
+        m = cp.build_mix(5.0, song, 1.0, self.SPB, [self.seg(6, 2, audio=True, volume=2.0)], self.clips)   # Segment ab 3.0 s
+        self.assertTrue(np.array_equal(m[:int(2.9 * cp.RATE)], song[:int(2.9 * cp.RATE)]), "Lied vor dem Video-Ton veraendert")
+        self.assertLessEqual(float(np.abs(m).max()), 1.0 + 1e-6)
+        self.assertLess(rms(self.at(m, 3.2, 3.8)), rms(self.at(song, 3.2, 3.8)) * 1.3)      # im Segment begrenzt
+        quiet = cp.build_mix(5.0, song * 0.2, 1.0, self.SPB, [self.seg(6, 2, audio=True)], self.clips)
+        self.assertTrue(np.array_equal(quiet[:int(2.9 * cp.RATE)], (song * 0.2)[:int(2.9 * cp.RATE)]))
+
+    def test_limit_function_guarantees_ceiling(self):
+        rng = np.random.RandomState(1)
+        loud = (rng.randn(cp.RATE, 2) * 1.5).astype(np.float32)
+        self.assertLessEqual(float(np.abs(cp.limit(loud)).max()), 1.0 + 1e-6)
+        ok = np.full((1000, 2), 0.7, np.float32)
+        self.assertIs(cp.limit(ok), ok)                                      # nichts zu tun: unveraendert (gleiches Objekt)
+        self.assertEqual(len(cp.limit(np.zeros((0, 2), np.float32))), 0)
+
+    def test_seg_volume_is_validated(self):
+        self.assertEqual(cp.Seg.from_dict({"volume": 99}).volume, 2.0)
+        self.assertEqual(cp.Seg.from_dict({"volume": -3}).volume, 0.0)
+        self.assertEqual(cp.Seg.from_dict({"volume": "laut"}).volume, 1.0)
+        self.assertIs(cp.Seg.from_dict({"audio": 1}).audio, True)
+        self.assertFalse(cp.Seg().audio)                                      # Standard: aus
+
+    # ---- bis zur fertigen Datei
+    def export(self, name, segs, audio=True, vol=1.0, out="mp4", until_song=False):
+        path = os.path.join(self.d, name + "." + out)
+        cp.export_project(segs, self.clips, 120.0, (160, 90), 10, path, audio=self.song if audio else None,
+                          audio_offset=0.5, song_volume=vol, until_song=until_song)
+        return path
+
+    def audio_rms(self, path):
+        return rms(rl._decode_mono(path, 22050)) if "Audio:" in rl._ffmpeg_info(path) else None
+
+    def test_export_song_volume(self):
+        full = self.audio_rms(self.export("v100", [self.seg(0, 8, clip=2)], vol=1.0))
+        half = self.audio_rms(self.export("v050", [self.seg(0, 8, clip=2)], vol=0.5))
+        self.assertGreater(full, 0.05)
+        self.assertAlmostEqual(half / full, 0.5, delta=0.06)                  # halbe Lautstaerke, gemessen in der Datei
+        quiet = self.export("v000", [self.seg(0, 8, clip=2)], vol=0.0)
+        self.assertIsNone(self.audio_rms(quiet), "bei Lautstaerke 0 und ohne Video-Ton darf keine Tonspur entstehen")
+
+    def test_export_mixes_video_audio_with_song(self):
+        song_only = self.export("s1", [self.seg(0, 8, clip=0)], vol=1.0)                       # Video-Ton aus
+        mixed = self.export("s2", [self.seg(0, 8, clip=0, audio=True, volume=2.0)], vol=1.0)    # Video-Ton an (doppelt laut)
+        self.assertGreater(self.audio_rms(mixed), self.audio_rms(song_only) * 1.1)            # lauter, da zusaetzlicher Ton
+        only_video = self.export("s3", [self.seg(0, 8, clip=0, audio=True)], audio=False)      # ohne Lied
+        self.assertGreater(self.audio_rms(only_video), 0.03, "Video-Ton ohne Lied fehlt")
+        no_audio = self.export("s4", [self.seg(0, 8, clip=0)], audio=False)                    # nichts: kein Ton
+        self.assertIsNone(self.audio_rms(no_audio))
+        gif = self.export("s5", [self.seg(0, 4, clip=0, audio=True)], out="gif")
+        self.assertGreater(os.path.getsize(gif), 100)                                         # GIF: kein Ton, kein Fehler
+
+    def test_export_song_volume_applies_with_video_audio_too(self):
+        loud = self.audio_rms(self.export("m1", [self.seg(0, 8, clip=0, audio=True)], vol=1.0))
+        soft = self.audio_rms(self.export("m2", [self.seg(0, 8, clip=0, audio=True)], vol=0.2))
+        self.assertLess(soft, loud * 0.8)
+
+
 if __name__ == "__main__":
     unittest.main()

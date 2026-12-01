@@ -105,7 +105,7 @@ def fmt_time(t):
 
 # ------------------------------------------------------------------------------ Audio
 class Audio:
-    """Wiedergabe des Liedes ab beliebiger Stelle. Windows: winsound aus einer temporaeren WAV-Datei.
+    """Wiedergabe der fertigen Tonmischung (Lied + Video-Ton) ab beliebiger Stelle. Windows: winsound aus einer WAV-Datei.
 
     Hinweis: winsound kann WAV-Daten aus dem Speicher NICHT asynchron abspielen (SND_MEMORY + SND_ASYNC
     wirft RuntimeError) - deshalb der Umweg ueber eine Datei. Zwei Dateien im Wechsel, damit die laufende
@@ -113,7 +113,7 @@ class Audio:
     """
 
     def __init__(self, ws="auto"):
-        self.pcm = None
+        self.pcm = None             # 16-Bit-Stereo-Mischung ab Zeitleisten-Null (Bytes)
         self.failed = None          # Fehlertext, falls es kein Audiogeraet gibt
         self._n = 0
         if ws == "auto":
@@ -126,12 +126,6 @@ class Audio:
     @property
     def available(self):
         return self.ws is not None
-
-    def load(self, path):
-        if not self.available:
-            return
-        self.pcm = rl._run(["ffmpeg", "-v", "error", "-i", path, "-vn", "-ac", "2", "-ar", str(RATE),
-                            "-t", "600", "-f", "s16le", "-"]).stdout
 
     def _tmp(self):
         import tempfile
@@ -334,6 +328,8 @@ class App:
         self._tick_n = 0
         self._sug = []
         self.song_band = None               # Band, aus dem Raster/Takt bestimmt wurden (all/bass)
+        self.song_pcm = None                # Lied als int16 (n, 2), 44,1 kHz - Grundlage der Vorschau-Mischung
+        self._aud_cache, self._audio_fp = {}, None
         self.bass = None                    # (flux, zeiten) des Bassbereichs
         self.bass_abs = []                  # Bass-Hits in Liedzeit (s)
         self._bass_cache = None
@@ -351,6 +347,7 @@ class App:
         self.o_bpl, self.o_anchor = tk.IntVar(value=1), tk.IntVar(value=0)
         self.o_shift = tk.DoubleVar(value=0.0)
         self.band_var = tk.StringVar(value="Auto")
+        self.vol_var = tk.DoubleVar(value=100.0)        # Lautstaerke des Liedes in %
         self.sens_var = tk.DoubleVar(value=1.0)
         self.o_ref = tk.StringVar(value=REF_LABELS["grid"])
         self.o_auto = tk.StringVar(value=rl.SUGGEST_MODES["balanced"])
@@ -365,6 +362,7 @@ class App:
         self.s_start, self.s_len, self.s_fin, self.s_fout, self.s_tbeats = nv(), nv(8.0), nv(), nv(), nv(1.0)
         self.s_fit, self.s_trans, self.s_color = sv(cp.FITS["cover"]), sv(cp.TRANSITIONS["none"]), sv("#ffffff")
         self.s_restart, self.s_box = tk.BooleanVar(value=True), tk.BooleanVar(value=False)
+        self.s_audio, self.s_vol = tk.BooleanVar(value=False), nv(100.0)
         self.s_size, self.s_abeats = nv(8.0), nv(0.5)
         self.s_pos, self.s_font = sv(cp.TEXT_POS["bottom"]), sv(cp.TEXT_FONT["bold"])
         self.s_ain, self.s_aout = sv(cp.TEXT_IN["fade"]), sv(cp.TEXT_OUT["fade"])
@@ -408,6 +406,9 @@ class App:
                bordercolor=[("focus", C["cyan"])])
         st.configure("Horizontal.TScrollbar", background=C["line2"], troughcolor=C["field"], bordercolor=C["field"],
                      arrowcolor=C["cyan"], lightcolor=C["line2"], darkcolor=C["line2"])
+        st.configure("Horizontal.TScale", background=C["cyan"], troughcolor=C["field"], bordercolor=C["line2"],
+                     lightcolor=C["cyan"], darkcolor=C["cyan"], focuscolor=C["cyan"])
+        st.map("Horizontal.TScale", background=[("active", C["accent"])])
         st.configure("Horizontal.TProgressbar", background=C["accent"], troughcolor=C["field"], bordercolor=C["line2"])
         self.root.option_add("*TCombobox*Listbox.background", C["field"])
         self.root.option_add("*TCombobox*Listbox.foreground", C["text"])
@@ -508,6 +509,15 @@ class App:
         self._spin(row4, self.sens_var, 0.3, 3.0, 0.1, width=5, fmt="%.1f").pack(side="left", padx=8)
         self.lbl_bass = self._label(f, "Bass-Hits: -")
         self.lbl_bass.pack(fill="x", pady=(4, 0))
+        row5 = tk.Frame(f, bg=C["raised"])
+        row5.pack(fill="x", pady=(8, 0))
+        self._label(row5, "Lautstärke %").pack(side="left")
+        ttk.Scale(row5, variable=self.vol_var, from_=0, to=200, orient="horizontal", length=140,
+                  command=lambda v: self.vol_var.set(round(float(v)))).pack(side="left", padx=8)
+        self.lbl_volv = tk.Label(row5, text="100", width=4, anchor="e", fg=C["cyan"], bg=C["raised"], font=self.f_mono)
+        self.lbl_volv.pack(side="left")
+        self.vol_var.trace_add("write", lambda *a: self.lbl_volv.configure(text="%d" % round(self._vol() * 100)))
+        self._label(f, "Gilt für Vorschau und Export. 100 = unverändert, 0 = stumm.", wraplength=280).pack(fill="x")
 
         p, f = self._panel(left, "02 Clips", edge=C["cyan"])
         p.pack(fill="x", pady=(0, 8))
@@ -1089,6 +1099,34 @@ class App:
         ck = self.bass_clock() if clip.ref == "bass" else None
         return ck.u(t) if ck is not None else t * self.bpm / 60.0
 
+    # ---------------------------------------------------------------- Ton: Lautstaerke, Video-Ton, Mischung
+    def _vol(self):
+        try:
+            return min(200.0, max(0.0, float(self.vol_var.get()))) / 100.0
+        except (tk.TclError, ValueError):
+            return 1.0
+
+    def build_mix_array(self):
+        """Tonspur des ganzen Projekts (float32 (n, 2)) - dieselbe Funktion wie im Export (compose.build_mix)."""
+        dur = max(self.play_end(), 0.5)
+        song = None
+        if self.song_pcm is not None:
+            o = int(self.offset() * cp.RATE)
+            song = self.song_pcm[o:o + int(dur * cp.RATE) + 1].astype(np.float32) / 32767.0   # ab Schlag 1
+        clips = [types.SimpleNamespace(path=c.path, ana=c.ana) for c in self.clips]
+        return cp.build_mix(dur, song, self._vol(), 60.0 / self.bpm, self.segs, clips, self._aud_cache)
+
+    def _sync_audio(self, force=False):
+        """Wiedergabe-Mischung neu bauen, wenn sich etwas Ton-relevantes geaendert hat (Lautstaerke, Segmente, BPM ...)."""
+        fp = (round(self._vol(), 3), round(self.offset(), 4), round(self.bpm, 3), id(self.song_pcm), round(self.play_end(), 3),
+              tuple((s.clip, s.start, s.length, s.volume, s.fade_in, s.fade_out) for s in self.segs if s.kind == "clip" and s.audio))
+        if not force and fp == self._audio_fp:
+            return
+        self._audio_fp = fp
+        if self.audio.available:
+            has_sound = self.song_pcm is not None or any(s.kind == "clip" and s.audio for s in self.segs)
+            self.audio.pcm = (np.clip(self.build_mix_array(), -1.0, 1.0) * 32767.0).astype(np.int16).tobytes() if has_sound else None
+
     # ---------------------------------------------------------------- Zeitleiste: Segmente (Clips, Text)
     def _clip_segs(self):
         return [(i, s) for i, s in enumerate(self.segs) if s.kind == "clip"]
@@ -1231,6 +1269,15 @@ class App:
         self._label(gc, "Dauer (Beats)").grid(row=4, column=0, sticky="w", pady=3)
         self._spin(gc, self.s_tbeats, 0.25, 64, 0.25, width=6, cmd=self._apply_seg, fmt="%.2f").grid(row=4, column=1, padx=6, sticky="w")
         self._check(cf, "Loop startet am Segmentanfang", self.s_restart, self._apply_seg).pack(fill="x", pady=(4, 0))
+        self.chk_vaud = self._check(cf, "Ton des Videos mitspielen", self.s_audio, self._apply_seg)
+        self.chk_vaud.pack(fill="x", pady=(2, 0))
+        gv = tk.Frame(cf, bg=C["raised"])
+        gv.pack(fill="x")
+        self._label(gv, "Video-Lautstärke %").grid(row=0, column=0, sticky="w", pady=3)
+        self.spin_vvol = self._spin(gv, self.s_vol, 0, 200, 5, width=6, cmd=self._apply_seg, fmt="%.0f")
+        self.spin_vvol.grid(row=0, column=1, padx=6, sticky="w")
+        self.lbl_vaud = self._label(cf, "", wraplength=270)
+        self.lbl_vaud.pack(fill="x")
 
         tf = self.seg_text_f = tk.Frame(body, bg=C["raised"])
         self._label(tf, "Text").pack(fill="x")
@@ -1308,6 +1355,13 @@ class App:
                 self.s_trans.set(cp.TRANSITIONS[seg.trans])
                 self.s_tbeats.set(seg.trans_beats)
                 self.s_restart.set(seg.restart)
+                ana = self.clips[seg.clip].ana if 0 <= seg.clip < len(self.clips) else None
+                has = bool(ana and ana.get("has_audio"))
+                self.s_audio.set(seg.audio and has)
+                self.s_vol.set(round(seg.volume * 100))
+                self.chk_vaud.configure(state="normal" if has else "disabled")
+                self.spin_vvol.configure(state="normal" if has else "disabled")
+                self.lbl_vaud.configure(text="" if has else "Diese Quelle hat keinen Ton (GIFs haben nie Ton).")
                 self.seg_clip_f.pack(fill="x", before=self.seg_acts)
                 self.seg_order.pack(fill="x", pady=(4, 0))
             else:
@@ -1340,6 +1394,9 @@ class App:
                 seg.trans = TRANS_BY_LABEL.get(self.s_trans.get(), seg.trans)
                 seg.trans_beats = num(self.s_tbeats, 0.25, 64.0)
                 seg.restart = bool(self.s_restart.get())
+                ana = self.clips[seg.clip].ana if 0 <= seg.clip < len(self.clips) else None
+                seg.audio = bool(self.s_audio.get()) and bool(ana and ana.get("has_audio"))
+                seg.volume = num(self.s_vol, 0.0, 200.0) / 100.0
             else:
                 seg.text = self.s_text.get("1.0", "end-1c")[:500]
                 seg.size = num(self.s_size, 1.0, 50.0)
@@ -1450,9 +1507,11 @@ class App:
             dur = rl.audio_duration(path)
             wv = rl.waveform(path, 3000, est["downbeat_offset"], None)
             bf = None if keep_audio and self.bass is not None else rl.bass_flux(path)
+            pcm = None
             if not keep_audio:
-                self.audio.load(path)
-            return est, dur, wv, bf
+                f32 = cp.decode_pcm(path, 0.0, 600)                       # max. 10 Minuten
+                pcm = (np.clip(f32, -1.0, 1.0) * 32767.0).astype(np.int16)
+            return est, dur, wv, bf, pcm
 
         def done(res):
             self._song_busy = False
@@ -1463,9 +1522,10 @@ class App:
             if kind == "err":
                 self.set_status("Lied: %s" % p, warn=True)
                 return
-            est, dur, wv, bf = p
+            est, dur, wv, bf, pcm = p
             if not keep_audio:
                 self.stop()
+                self.song_pcm = pcm
             adj = restore["offset_adj"] if restore else (self.offset_adj if keep_audio else 0.0)
             self.song = dict(path=path, name=os.path.basename(path), bpm=est["bpm"], bar=est["beats_per_bar"],
                              offset=est["downbeat_offset"], est_offset=est["downbeat_offset"], dur=dur)
@@ -1481,6 +1541,7 @@ class App:
             self._update_song_info()
             self._after_timing_change()
             self._load_opts()
+            self._sync_audio(force=True)
             self.set_status("Lied: %s BPM, %d/4-Takt, Schlag 1 bei %.3f s, %d Bass-Hits, Raster aus %s%s." % (
                 est["bpm"], est["beats_per_bar"], est["downbeat_offset"], len(self.bass_abs),
                 "dem Bass (Kicks)" if est.get("band") == "bass" else "dem ganzen Spektrum",
@@ -1532,7 +1593,8 @@ class App:
 
     def _start_audio(self):
         self.audio.stop()
-        ok = self.audio.play(self.pos + self.offset())
+        self._sync_audio()
+        ok = self.audio.play(self.pos)
         if not ok and self.audio.failed and not getattr(self, "_warned_audio", False):
             self._warned_audio = True
             self.set_status("Kein Ton: %s - Vorschau läuft ohne Ton weiter." % self.audio.failed, warn=True)
@@ -1963,7 +2025,8 @@ class App:
             "song": ({**entry(self.song["path"]), "offset_adj": round(self.offset_adj, 4)} if self.song else None),
             "settings": {"band": self.band_var.get(), "sens": round(self._sens(), 2), "aspect": self.aspect_var.get(),
                          "res": self.res_var.get(), "fps": self.fps_var.get(), "fade": round(self._fade(), 2),
-                         "scan": self.scan_var.get(), "density": self.dens_var.get(), "magnet": bool(self.magnet_var.get())},
+                         "scan": self.scan_var.get(), "density": self.dens_var.get(), "magnet": bool(self.magnet_var.get()),
+                         "volume": round(self._vol() * 100.0, 1)},
             "clips": [{**entry(c.path), "bpl": c.bpl, "bpl_auto": c.bpl_auto, "anchor": c.anchor, "snap": c.snap,
                        "pingpong": c.pingpong, "reverse": c.reverse, "shift": c.shift, "ref": c.ref,
                        "auto_mode": c.auto_mode} for c in self.clips],
@@ -1993,6 +2056,8 @@ class App:
         if self._pending_snapshot and not self._song_busy and all(c.state != "lädt" for c in self.clips):
             self._saved_snap, self._pending_snapshot = self._snapshot(), False   # Projekt fertig geladen: Bezugspunkt
         self._update_title()
+        if not self.playing:
+            self._sync_audio()
 
     def save_project(self, save_as=False, path=None):
         path = path or (None if save_as else self.project_path)
@@ -2039,6 +2104,7 @@ class App:
         self._song_gen += 1                 # laufende Lied-Analyse verwerfen
         self.clips, self.sel, self.segs, self.sel_seg = [], None, [], None
         self.song, self.wave, self.bass, self.bass_abs, self._bass_cache = None, None, None, [], None
+        self.song_pcm, self._aud_cache, self._audio_fp, self.audio.pcm = None, {}, None, None
         self.offset_adj, self.pos, self.view_dur = 0.0, 0.0, None
         self.lbl_song.configure(text="kein Lied geladen")
         self.lbl_songinfo.configure(text="")
@@ -2084,6 +2150,7 @@ class App:
         self.band_var.set(pick(st.get("band"), ("Auto", "Alle", "Bass"), "Auto"))
         self.fade_var.set(num(st.get("fade"), 0, 10, 0.0))
         self.sens_var.set(num(st.get("sens"), 0.3, 3.0, 1.0))
+        self.vol_var.set(num(st.get("volume"), 0, 200, 100.0))
         self.magnet_var.set(bool(st.get("magnet", True)))
         self.bpm_var.set(num(d.get("bpm"), 30, 300, 120.0))
         missing, idx_map = [], {}
@@ -2147,8 +2214,11 @@ class App:
         clip_segs = [s for _, s in self._clip_segs() if 0 <= s.clip < len(self.clips)]
         w, h = cp.canvas_size(self.aspect_var.get(), cp.RESOLUTIONS.get(res, 720))
         dur = max([s.end for s in self.segs], default=0.0) * 60.0 / self.bpm
-        text = "%dx%d  ·  %d Clip-Segmente, %d Text(e)  ·  Dauer %s" % (
-            w, h, len(clip_segs), sum(1 for s in self.segs if s.kind == "text"), fmt_time(dur))
+        n_aud = sum(1 for s in clip_segs if s.audio and s.volume > 0 and (self.clips[s.clip].ana or {}).get("has_audio"))
+        text = "%dx%d  ·  %d Clip-Segmente, %d Text(e)  ·  Dauer %s\nTon: %s%s" % (
+            w, h, len(clip_segs), sum(1 for s in self.segs if s.kind == "text"), fmt_time(dur),
+            ("Lied %d %%" % round(self._vol() * 100)) if self.song else "kein Lied",
+            (", Video-Ton in %d Segment(en)" % n_aud) if n_aud else "")
         widths = [self.clips[s.clip].ana["width"] for s in clip_segs if self.clips[s.clip].ana]
         warn = ""
         if widths and w > 2 * max(widths):
@@ -2227,14 +2297,14 @@ class App:
         segs = [cp.Seg.from_dict(s.to_dict()) for s in self.segs]
         clips = [types.SimpleNamespace(path=c.path, ana=c.ana, plan=c.plan) for c in self.clips]
         clocks = {i: self.bass_clock() for i, c in enumerate(self.clips) if self._eff_ref(c) == "bass"}
-        bpm, song, off, fade = self.bpm, self.song, self.offset(), self._fade()
+        bpm, song, off, fade, vol = self.bpm, self.song, self.offset(), self._fade(), self._vol()
 
         def work():
             def prog(k, total):
                 self._post(lambda: self.set_status("Exportiere %s ... %d %%" % (os.path.basename(out), 100 * k // max(total, 1))))
             return cp.export_project(segs, clips, bpm, size, int(fps), out,
                                      audio=song["path"] if song and fmt == "mp4" else None, audio_offset=off,
-                                     clocks=clocks, fade=fade, until_song=until_song, progress=prog)
+                                     clocks=clocks, fade=fade, until_song=until_song, progress=prog, song_volume=vol)
 
         def done(res_):
             self.exporting = False
@@ -2465,12 +2535,13 @@ def selftest(app, ffmpeg_out):
     # ---- 8) Projekt speichern und spaeter weiterbearbeiten (inkl. Segmente, Uebergang, Text)
     pj = os.path.join(tmp, "proj", "test" + PROJECT_EXT)
     os.makedirs(os.path.dirname(pj))
+    app.vol_var.set(80)                  # Lautstaerke gehoert zum Projekt
     assert app.is_dirty(), "geaenderter Zustand muss als ungespeichert gelten"
     assert app.save_project(path=pj), "Speichern fehlgeschlagen"
     assert not app.is_dirty() and app.project_path == pj
     state = lambda: ([(c.name, c.bpl, c.bpl_auto, c.pingpong, c.reverse, c.shift, c.ref, c.auto_mode, c.anchor, c.snap)       # noqa: E731
                       for c in app.clips], [s.to_dict() for s in app.segs], round(app.bpm, 2), round(app.offset_adj, 3),
-                     app.aspect_var.get(), app.res_var.get(), app.fps_var.get(), app.band_var.get(), round(app._sens(), 2))
+                     app.aspect_var.get(), app.res_var.get(), app.fps_var.get(), app.band_var.get(), round(app._sens(), 2), round(app._vol(), 2))
     saved = state()
     with open(pj, encoding="utf-8") as fh:
         data = json.load(fh)
@@ -2529,27 +2600,95 @@ def selftest(app, ffmpeg_out):
     assert [(s.clip, s.start) for s in csegs()] == [(0, 0.0), (1, SEG_DEFAULT_BEATS)] and app.aspect_var.get() == "16:9"
     assert app.load_project(pj)
     pump(until=lambda: ready() and app.song is not None)
+    app.vol_var.set(100)
 
-    # ---- 9) Export: EIN Video aus der ganzen Zeitleiste, gewaehlte Aufloesung, mit Lied
+    # ---- 9) Ton: Lied-Lautstaerke und Video-Ton (an/aus, Lautstaerke); Vorschau-Mischung = Export-Mischung
+    app.vol_var.set(100)
+    rms = lambda a: float(np.sqrt(np.mean(np.square(a)))) if len(a) else 0.0     # noqa: E731
+    tonvid = os.path.join(tmp, "ton.mp4")
+    rl._run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=96x54:rate=25:duration=2",
+             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2", "-shortest",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", tonvid])
+    app.add_clips([tonvid])
+    pump(until=ready)
+    vseg, gseg = csegs()[-1], csegs()[0]
+    assert app.clips[vseg.clip].ana["has_audio"], "Video mit Ton nicht erkannt"
+    app.select_seg(app.segs.index(gseg))
+    assert str(app.chk_vaud.cget("state")) == "disabled", "GIF hat keinen Ton: Schalter muss gesperrt sein"
+    app.select_seg(app.segs.index(vseg))
+    assert str(app.chk_vaud.cget("state")) == "normal" and app.lbl_vaud.cget("text") == ""
+    i0, i1 = int(tt(vseg.start) * cp.RATE), int(tt(vseg.end) * cp.RATE)
+    base = app.build_mix_array()
+    pre = slice(int(tt(1) * cp.RATE), int(tt(5) * cp.RATE))                         # nur Lied
+    app.vol_var.set(50)
+    assert abs(rms(app.build_mix_array()[pre]) / rms(base[pre]) - 0.5) < 0.05, "Lied-Lautstaerke wirkt nicht in der Mischung"
+    app.vol_var.set(0)
+    assert float(np.abs(app.build_mix_array()[pre]).max()) == 0.0, "Lautstaerke 0 muss stumm sein"
+    app.vol_var.set(100)
+    app.s_audio.set(True)
+    app.s_vol.set(100)
+    app._apply_seg()
+    assert vseg.audio and vseg.volume == 1.0
+    on = app.build_mix_array()
+    assert rms(on[i0:i1]) > rms(base[i0:i1]) * 1.03, "Video-Ton nicht in der Mischung"
+    assert np.array_equal(on[:i0 - 2000], base[:i0 - 2000]), "Video-Ton darf vor seinem Segment nichts aendern"
+    app.s_vol.set(0)
+    app._apply_seg()
+    assert np.allclose(app.build_mix_array()[i0:i1], base[i0:i1]), "Video-Lautstaerke 0 muss wie 'aus' sein"
+    app.s_vol.set(150)
+    app._apply_seg()
+    assert vseg.volume == 1.5
+    pj4 = os.path.join(tmp, "proj", "ton" + PROJECT_EXT)
+    assert app.save_project(path=pj4)
+    app._reset_project()
+    assert app.load_project(pj4)
+    pump(until=lambda: ready() and app.song is not None)
+    vs2 = csegs()[-1]
+    assert vs2.audio and vs2.volume == 1.5 and abs(app._vol() - 1.0) < 1e-9, "Ton-Einstellungen nicht im Projekt gespeichert"
+    app.select_seg(app.segs.index(vs2))
+    app.s_audio.set(False)
+    app._apply_seg()
+
+    # ---- 10) Export: EIN Video aus der ganzen Zeitleiste, gewaehlte Aufloesung, mit Lied
     out = os.path.join(tmp, "out")
-    done = []
-    app.export("mp4", "480p", 25, out, "mein_video", on_done=done.append)
-    pump(until=lambda: bool(done))
-    assert done[0][0] == "ok", done
+    export = lambda name, **kw: _export_and_wait(app, pump, out, name, **kw)         # noqa: E731
+    path = export("mein_video")
     assert os.listdir(out) == ["mein_video.mp4"], "Export muss genau EINE Datei liefern: %s" % os.listdir(out)
-    path = os.path.join(out, "mein_video.mp4")
     info = rl.probe(path)
     want = cp.canvas_size(app.aspect_var.get(), 480)
     assert (info["width"], info["height"]) == want, "Aufloesung %sx%s statt %s" % (info["width"], info["height"], want)
     assert abs(info["duration"] - app.play_end()) < 0.3, "Dauer %.2f statt %.2f" % (info["duration"], app.play_end())
     assert "Audio:" in rl._ffmpeg_info(path), "Lied fehlt im Export"
-    done2 = []
-    app.export("mp4", "480p", 25, out, "mein_video", on_done=done2.append)    # gleicher Name: nichts ueberschreiben
-    pump(until=lambda: bool(done2))
+    export("mein_video")                                                       # gleicher Name: nichts ueberschreiben
     assert sorted(os.listdir(out)) == ["mein_video.mp4", "mein_video_2.mp4"], os.listdir(out)
+    # Lautstaerke aus dem Fenster kommt im Export an (gemessen in der Datei)
+    arms = lambda p: rms(rl._decode_mono(p, 22050)) if "Audio:" in rl._ffmpeg_info(p) else None   # noqa: E731
+    full = arms(path)
+    app.vol_var.set(30)
+    soft = arms(export("leise"))
+    assert abs(soft / full - 0.3) < 0.08, "Lied-Lautstaerke im Export: %.2f statt 0.30" % (soft / full)
+    app.vol_var.set(0)
+    app.s_audio.set(True)
+    app.s_vol.set(100)
+    app._apply_seg()
+    only_video = arms(export("nur_video_ton"))
+    assert only_video is not None and only_video > 0.01, "Video-Ton im Export fehlt (Lied stumm)"
+    app.s_audio.set(False)
+    app._apply_seg()
+    assert arms(export("stumm")) is None, "Lied stumm und Video-Ton aus: es darf keine Tonspur entstehen"
+    app.vol_var.set(100)                 # fuer den Screenshot: Normalzustand
     with open(ffmpeg_out, "w", encoding="utf-8") as fh:
         fh.write("SELFTEST OK\nBPM %.2f Takt %d/4 Schlag1 %.3f\nSegmente %d, Export %dx%d %.1fs\n" % (
             app.song["bpm"], app.song["bar"], app.song["offset"], len(app.segs), info["width"], info["height"], info["duration"]))
+
+
+def _export_and_wait(app, pump, out, name, **kw):
+    """Hilfsfunktion des Selbsttests: Export ueber die Fenster-Funktion starten und auf das Ergebnis warten."""
+    done = []
+    app.export("mp4", "480p", 25, out, name, on_done=done.append, **kw)
+    pump(until=lambda: bool(done))
+    assert done[0][0] == "ok", done
+    return done[0][1]["out"]
 
 
 def run(selftest_out=None, shot=None, quit_after_start=False, root=None):

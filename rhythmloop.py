@@ -84,7 +84,8 @@ def probe(path):
         w, h = h, w
     fm = re.search(r"([\d.]+) fps", info) or re.search(r"([\d.]+) tbr", info)
     fps = min(max(float(fm.group(1)) if fm else 25.0, 1.0), 60.0)
-    return {"width": w, "height": h, "fps": fps, "duration": _duration(info)}
+    has_audio = bool(re.search(r"Stream #\d+:\d+[^\n]*: Audio:", info))   # GIFs haben nie Ton, Videos oft
+    return {"width": w, "height": h, "fps": fps, "duration": _duration(info), "has_audio": has_audio}
 
 
 def audio_duration(path):
@@ -255,7 +256,7 @@ def analyze(path, max_frames=ANALYSIS_MAX_FRAMES):
     gaps = [(f[(i + 1) % len(f)] - f[i]) % L or L for i in range(len(f))] if len(f) > 1 else [L]
     beats = len(hits) if _is_even(hits, L) else 1
     return {
-        "file": path, "fps": info["fps"], "width": info["width"], "height": info["height"],
+        "file": path, "fps": info["fps"], "width": info["width"], "height": info["height"], "has_audio": info["has_audio"],
         "frames_analyzed": len(g), "loop": {**loop, "seconds": round(L / info["fps"], 3)},
         "hits": hits, "hit_gap_frames": gaps,
         "hit_gap_seconds": [round(x / info["fps"], 3) for x in gaps],
