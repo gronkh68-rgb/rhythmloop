@@ -602,8 +602,8 @@ class App:
         self.tl.bind("<Button-4>", lambda e: self._tl_zoom(e.x, 1 / 1.25))
         self.tl.bind("<Button-5>", lambda e: self._tl_zoom(e.x, 1.25))
         self.tl.bind("<Shift-MouseWheel>", self._tl_wheel_pan)
-        tk.Label(mid, text="Segment ziehen = verschieben, Kanten = Länge  ·  Klick leer = scrubben  ·  Rad = zoomen  ·  "
-                           "Leertaste Play  ·  S teilen  ·  Entf löschen  ·  Strg+D duplizieren",
+        tk.Label(mid, text="Segment ziehen = verschieben/umsortieren, Kanten = Länge  ·  Klick leer = scrubben  ·  "
+                           "Leertaste Play  ·  S teilen  ·  Entf löschen (Umschalt: Lücke schließen)  ·  Strg+Z",
                  fg=C["dim"], bg=C["bg"], font=self.f_small, anchor="w").grid(row=4, column=0, sticky="ew", pady=(4, 0))
 
         # ---- rechts: Optionen
@@ -690,6 +690,7 @@ class App:
         r.bind("<Shift-Right>", guard(lambda: self.step(1, True)))
         r.bind("<Home>", guard(lambda: self.seek(0)))
         r.bind("<Delete>", guard(self.delete_seg))
+        r.bind("<Shift-Delete>", guard(lambda: self.delete_seg(ripple=True)))
         r.bind("<s>", guard(self.split_seg))
         r.bind("<S>", guard(self.split_seg))
         r.bind("<Control-d>", lambda e: (self.duplicate_seg(), "break")[1])
@@ -1232,11 +1233,17 @@ class App:
         self._load_seg_ui()
         self._redraw_tl()
 
-    def delete_seg(self):
+    def delete_seg(self, ripple=False):
+        """Segment loeschen. ripple=True: die folgenden Clip-Segmente rutschen nach vorn (Luecke wird geschlossen)."""
         i = self.sel_seg
         if i is None or i >= len(self.segs):
             return
+        gone = self.segs[i]
         del self.segs[i]
+        if ripple and gone.kind == "clip":
+            for sg in self.segs:
+                if sg.kind == "clip" and sg.start >= gone.end - 1e-9:
+                    sg.start = max(0.0, sg.start - gone.length)
         self._refresh_list()
         self.select_seg(None)
         self._refresh_preview(force=True)
@@ -1384,6 +1391,7 @@ class App:
         r1.pack(fill="x", pady=(8, 0))
         for text, cmd in (("Teilen", self.split_seg), ("Duplizieren", self.duplicate_seg), ("Löschen", self.delete_seg)):
             self._btn(r1, text, cmd, w=86, bg=C["raised"]).pack(side="left", padx=(0, 4))
+        self._btn(acts, "Löschen + Lücke schließen", lambda: self.delete_seg(ripple=True), w=190, bg=C["raised"]).pack(anchor="w", pady=(4, 0))
         self.seg_order = tk.Frame(acts, bg=C["raised"])
         self._btn(self.seg_order, "◀ Reihenfolge", lambda: self.move_seg_order(-1), w=120, bg=C["raised"]).pack(side="left", padx=(0, 4))
         self._btn(self.seg_order, "Reihenfolge ▶", lambda: self.move_seg_order(1), w=120, bg=C["raised"]).pack(side="left")
@@ -2034,20 +2042,39 @@ class App:
 
     def _tl_press(self, e):
         idx, zone = self._tl_hit(e.x, e.y)
-        if idx is not None:                         # Segment: auswaehlen, verschieben oder in der Laenge aendern
+        if idx is not None:                         # Segment: auswaehlen, verschieben, umsortieren oder Laenge aendern
             self.select_seg(idx)
             seg = self.segs[idx]
-            others = [s for j, s in enumerate(self.segs) if j != idx and seg.kind == "clip" and s.kind == "clip"]
-            self._drag = dict(idx=idx, zone=zone, x=e.x, start=seg.start, length=seg.length,
-                              lo=max([s.end for s in others if s.end <= seg.start + 1e-6], default=0.0),
-                              hi=min([s.start for s in others if s.start >= seg.end - 1e-6], default=float("inf")))
             self._was_playing = False
+            others, k0, gaps, t0 = [], 0, [], 0.0
+            if seg.kind == "clip":
+                order0 = sorted((s for s in self.segs if s.kind == "clip"), key=lambda s: s.start)
+                others = [(s, s.start, s.length) for s in order0 if s is not seg]       # Ausgangslage der Nachbarn
+                k0 = order0.index(seg)                                                  # Platz in der Reihenfolge
+                gaps = [max(0.0, b.start - a.end) for a, b in zip(order0, order0[1:])]  # Luecken zwischen den Plaetzen
+                t0 = order0[0].start
+            self._drag = dict(idx=idx, zone=zone, x=e.x, start=seg.start, length=seg.length, kind=seg.kind,
+                              others=others, k0=k0, gaps=gaps, t0=t0,
+                              lo=(others[k0 - 1][1] + others[k0 - 1][2]) if k0 > 0 else 0.0,
+                              hi=others[k0][1] if k0 < len(others) else float("inf"))
             return
         self._drag = None                           # sonst: Abspielposition setzen (scrubben)
         self._was_playing = self.playing
         if self.playing:
             self.pause()
         self.seek(self._x_to_t(e.x))
+
+    def _snap_edges(self, start, length, exclude, thr):
+        """Magnet an Segmentkanten: Start oder Ende rasten an der Kante eines anderen Segments (oder am Abspielkopf) ein,
+        wenn sie naeher als `thr` Beats sind. Sonst bleibt `start` unveraendert."""
+        edges = [e for s in self.segs if s is not exclude for e in (s.start, s.end)] + [self.pos * self.bpm / 60.0]
+        best = None
+        for edge in edges:
+            for off in (0.0, length):
+                dist = abs(start + off - edge)
+                if dist <= thr and (best is None or dist < best[0]):
+                    best = (dist, edge - off)
+        return best[1] if best else start
 
     def _tl_drag(self, e):
         if self._drag is None:
@@ -2062,8 +2089,24 @@ class App:
         snap = lambda v: round(v / step) * step                                   # noqa: E731
         delta = (e.x - d["x"]) / W * vd / spb
         minlen = max(step, 0.25)
+        thr = 7.0 / max(W / vd * spb, 1e-9)                                       # 7 Pixel in Beats
         if d["zone"] == "m":
-            seg.start = max(d["lo"], min(max(0.0, snap(d["start"] + delta)), d["hi"] - seg.length))
+            s = max(0.0, snap(d["start"] + delta))
+            dc = s + seg.length / 2.0
+            # Ueber die Mitte eines Nachbarn gezogen = Platz tauschen (Reihenfolge aendern)
+            k = sum(1 for (_, os_, ol) in d["others"] if os_ + ol / 2.0 < dc) if d["kind"] == "clip" else d["k0"]
+            for (o, os_, _) in d["others"]:
+                o.start = os_                                                     # Ausgangslage (falls schon umsortiert)
+            if d["kind"] == "clip" and k != d["k0"]:
+                order = [o for (o, _, _) in d["others"][:k]] + [seg] + [o for (o, _, _) in d["others"][k:]]
+                pos = d["t0"]
+                for j, sg in enumerate(order):                                    # Segmente rutschen in die Plaetze
+                    sg.start = pos
+                    pos = sg.end + (d["gaps"][j] if j < len(d["gaps"]) else 0.0)
+            else:                                                                 # gleiche Reihenfolge: frei in der Luecke
+                if self.magnet_var.get():
+                    s = self._snap_edges(s, seg.length, seg, thr)
+                seg.start = max(d["lo"], min(s, d["hi"] - seg.length))
         elif d["zone"] == "r":
             seg.length = max(minlen, min(snap(d["start"] + d["length"] + delta) - d["start"], d["hi"] - d["start"]))
         else:
@@ -2762,8 +2805,12 @@ def selftest(app, ffmpeg_out):
     assert app.clip is app.clips[1], "Rhythmus-Optionen gehoeren nicht zum gewaehlten Segment"
     app._tl_drag(ev(cx + 2.2 * ppb, cy))
     assert app.segs[1].start == SEG_DEFAULT_BEATS + 2, "Verschieben rastet nicht auf Beats: %s" % app.segs[1].start
-    app._tl_drag(ev(cx - 9 * ppb, cy))                              # weit nach links: vom Nachbarn (Ende bei 8) gestoppt
+    app._tl_drag(ev(cx - 2 * ppb, cy))                              # nach links, aber nicht ueber die Mitte: Nachbar (Ende bei 8) haelt an
     assert app.segs[1].start == SEG_DEFAULT_BEATS, "Segment ueberlappt den Nachbarn: %s" % app.segs[1].start
+    app._tl_drag(ev(cx - 9 * ppb, cy))                              # ueber die Mitte des Nachbarn: Plaetze werden getauscht
+    assert app.segs[1].start == 0.0 and app.segs[0].start == app.segs[1].end, "Tausch beim Ziehen nach links"
+    app._tl_drag(ev(cx - 2 * ppb, cy))                              # zurueck: Ausgangslage
+    assert app.segs[1].start == SEG_DEFAULT_BEATS and app.segs[0].start == 0.0
     app._tl_release(ev(cx, cy))
     x0, y0, x1, y1, _ = item(1)
     app._tl_press(ev(x1 - 3, (y0 + y1) / 2))                        # rechte Kante
@@ -2790,7 +2837,81 @@ def selftest(app, ffmpeg_out):
     app._tl_press(ev(-50, 5))
     app._tl_release(ev(0, 0))                                       # Klick ins Leere = Scrubben (kein Segment gewaehlt/gezogen)
 
+    # ---- 3b) Umsortieren per Ziehen: ueber den Nachbarn ziehen = Plaetze tauschen (auch an mehreren vorbei)
+    app.select_seg(None)
+    app._undo_tick(force=True)
+    sig_3b, depth_3b = app._capture()["sig"], len(app._undo)
+    ppb = app.tl.winfo_width() / app._view()[1] * spb
+    item = lambda s: next(it for it in app._tl_items if it[4] == app.segs.index(s))   # noqa: E731
+    first, second = csegs()[0], csegs()[1]
+    la, lb, clip_first, clip_second = first.length, second.length, first.clip, second.clip
+    x0, y0, x1, y1, _ = item(first)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    app._tl_press(ev(cx, cy))
+    app._tl_drag(ev(cx + 0.5 * ppb, cy))                            # kaum bewegt: gleiche Reihenfolge
+    assert csegs()[0] is first, "zu frueh umsortiert"
+    app._tl_drag(ev(cx + (la / 2 + lb / 2 + 1) * ppb, cy))          # ueber die Mitte des Nachbarn
+    cs = csegs()
+    assert cs[0] is second and cs[1] is first, "Plaetze nicht getauscht"
+    assert cs[0].start == 0.0 and abs(cs[1].start - cs[0].end) < 1e-9, "nach dem Tausch Luecke/Ueberlappung: %s" % [(s.start, s.end) for s in cs]
+    app._tl_drag(ev(cx, cy))                                        # zurueck an die Ausgangsstelle: alles wie vorher
+    assert csegs()[0] is first and first.start == 0.0 and abs(second.start - first.end) < 1e-9, "Umsortieren nicht umkehrbar"
+    app._tl_drag(ev(cx + (la / 2 + lb / 2 + 1) * ppb, cy))
+    app._tl_release(ev(cx, cy))
+    app._undo_tick(force=True)
+    assert [s.clip for s in csegs()[:2]] == [clip_second, clip_first]
+    assert len(app._undo) == depth_3b + 1, "Umsortieren muss EIN Verlaufsschritt sein"
+    assert app.undo() and [s.clip for s in csegs()[:2]] == [clip_first, clip_second], "Undo: Umsortieren"
+    # an ZWEI Segmenten vorbei: letztes Segment nach ganz vorn ziehen
+    app.select_seg(app.segs.index(csegs()[0]))
+    app.duplicate_seg()                                             # dritter Clip hinten
+    pump(0.7)
+    cs = csegs()
+    assert len(cs) == 3, "Duplizieren: %d Clip-Segmente (%s)" % (len(cs), [(x.clip, x.start, x.length) for x in cs])
+    order_before = [s.clip for s in cs]
+    last = cs[2]
+    x0, y0, x1, y1, _ = item(last)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    app._tl_press(ev(cx, cy))
+    app._tl_drag(ev(cx - (last.start + 2) * ppb, cy))               # weit nach links, ueber beide Nachbarn
+    app._tl_release(ev(cx, cy))
+    cs = csegs()
+    assert cs[0] is last and [s.clip for s in cs] == [order_before[2], order_before[0], order_before[1]], "an zwei Segmenten vorbei"
+    assert cs[0].start == 0.0 and all(abs(b.start - a.end) < 1e-9 for a, b in zip(cs, cs[1:])), "Luecken nach dem Umsortieren"
+    # Luecken zwischen Segmenten bleiben beim Tausch erhalten
+    app.undo()
+    app.undo()
+    # Magnet an Segmentkanten
+    a, b = csegs()[0], csegs()[1]
+    app.pos = 0.0
+    app.magnet_var.set(True)
+    assert app._snap_edges(b.start + 0.1, 4.0, b, 0.2) == a.end, "Magnet: Start soll an Kante rasten"
+    assert app._snap_edges(a.end - 4.0 - 0.1, 4.0, b, 0.2) == a.end - 4.0, "Magnet: Ende soll an Kante rasten"
+    assert app._snap_edges(a.end + 5.0, 2.0, b, 0.2) == a.end + 5.0, "ausserhalb der Reichweite nichts aendern"
+    # Loeschen + Luecke schliessen
+    app.select_seg(app.segs.index(csegs()[0]))
+    app.duplicate_seg()
+    pump(0.7)
+    cs = csegs()
+    assert len(cs) == 3, "Duplizieren: %d Clip-Segmente" % len(cs)
+    mid, tail = cs[1], cs[2]
+    tail_start, mid_len = tail.start, mid.length
+    app.select_seg(app.segs.index(mid))
+    app.delete_seg(ripple=True)
+    cs = csegs()
+    assert len(cs) == 2 and abs(cs[1].start - (tail_start - mid_len)) < 1e-9 and abs(cs[1].start - cs[0].end) < 1e-9, \
+        "Luecke wurde nicht geschlossen: %s" % [(s.start, s.end) for s in cs]
+    app.undo()
+    app.select_seg(app.segs.index(csegs()[1]))
+    app.delete_seg()                                                # ohne Ripple bleibt die Luecke
+    cs = csegs()
+    assert len(cs) == 2 and cs[1].start > cs[0].end + 1e-9, "normales Loeschen darf nachfolgende Segmente nicht verschieben"
+    while len(app._undo) > depth_3b:
+        assert app.undo()
+    assert app._capture()["sig"] == sig_3b, "Zustand nach den Umsortier-Tests nicht wiederhergestellt"
+
     # ---- 4) Uebergang, Ein-/Ausblenden und Text (Text = eigenes Segment)
+    cs = csegs()                                                    # frisch: nach Undo sind die Segment-Objekte neu aufgebaut
     app.select_seg(app.segs.index(cs[1]))
     cut = cs[1].start
     app.s_trans.set(cp.TRANSITIONS["fade"])
