@@ -216,6 +216,24 @@ class TestComposer(unittest.TestCase):
 
 
 # ------------------------------------------------------------------------------------- Export bis zur Datei
+class TestRawFrames(unittest.TestCase):
+    def test_read_close_and_delete(self):
+        """Regression (Windows): Zwischendateien muessen nach dem Export loeschbar sein (kein offenes Mapping)."""
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "f.raw")
+        frames = np.random.RandomState(0).randint(0, 255, (5, 4, 6, 3), dtype=np.uint8)
+        frames.tofile(p)
+        rf = rl.RawFrames(p, 5, 4, 6, start=1, count=3)
+        self.assertEqual(len(rf), 3)
+        self.assertTrue(np.array_equal(rf[0], frames[1]))
+        self.assertTrue(np.array_equal(rf[2], frames[3]))
+        with self.assertRaises(IndexError):
+            rf[3]
+        rf.close()
+        os.remove(p)                                            # unter Windows nur moeglich, wenn die Datei geschlossen ist
+        self.assertFalse(os.path.exists(p))
+
+
 class TestExport(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -264,6 +282,13 @@ class TestExport(unittest.TestCase):
         white = lambda a: int(((a[..., 0] > 200) & (a[..., 1] > 200) & (a[..., 2] > 200)).sum())
         self.assertEqual(white(low[2]), 0)                                      # 0.2 s: noch kein Text
         self.assertGreater(white(low[15]), 50)                                  # 1.5 s: Text da
+
+    def test_export_leaves_no_temp_files_behind(self):
+        """Regression (Windows): Zwischendateien duerfen nach dem Export nicht liegenbleiben."""
+        before = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("rl_export_")}
+        cp.export_project([cp.Seg(start=0, length=2, clip=0)], self.clips, 120.0, (160, 90), 10, os.path.join(self.d, "t.mp4"))
+        after = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("rl_export_")}
+        self.assertEqual(after - before, set(), "Export-Zwischendateien wurden nicht aufgeraeumt")
 
     def test_contain_gives_black_bars(self):
         out = os.path.join(self.d, "c.mp4")

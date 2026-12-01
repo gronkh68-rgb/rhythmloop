@@ -367,7 +367,7 @@ class Composer:
 
 # ----------------------------------------------------------------------------------------------- Export
 class ExportProvider:
-    """Clip-Bilder in Exportaufloesung von der Festplatte (np.memmap) - kein RAM-Limit bei 1080p und mehr."""
+    """Clip-Bilder in Exportaufloesung von der Festplatte (einzeln gelesen) - kein RAM-Limit bei 1080p und mehr."""
 
     def __init__(self, clips, size, spb, clocks, tmpdir):
         self.clips, self.size, self.spb, self.clocks, self.tmp = clips, size, spb, clocks or {}, tmpdir
@@ -380,15 +380,21 @@ class ExportProvider:
             a = c.ana
             s, L = a["loop"]["start"], a["loop"]["length"]
             W, H = self.size
-            self._mm[key] = rl.read_frames_memmap(c.path, a["fps"], W, H, self.tmp, rl.scale_filter(W, H, fit),
-                                                  max_frames=s + L, start=s, count=L)
+            self._mm[key] = rl.read_frames_file(c.path, a["fps"], W, H, self.tmp, rl.scale_filter(W, H, fit),
+                                                max_frames=s + L, start=s, count=L)
         return self._mm[key]
 
     def frame(self, seg, t, t0):
         c = self.clips[seg.clip]
         fr = self._frames(seg.clip, seg.fit)
         u = clip_position(t, t0, self.spb, seg.restart, self.clocks.get(seg.clip))
-        return np.asarray(fr[min(c.plan.frame_at(u), len(fr) - 1)])
+        return fr[min(c.plan.frame_at(u), len(fr) - 1)]
+
+    def close(self):
+        """Alle Dateien schliessen - Voraussetzung dafuer, dass der Ordner unter Windows geloescht werden kann."""
+        for fr in self._mm.values():
+            fr.close()
+        self._mm.clear()
 
 
 def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.0, clocks=None, fade=0.0,
@@ -400,17 +406,21 @@ def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.
     Rueckgabe: Infos zum Ergebnis.
     """
     spb = 60.0 / bpm
-    with tempfile.TemporaryDirectory(prefix="rl_export_") as tmp:
-        comp = Composer(segs, bpm, size, ExportProvider(clips, size, spb, clocks, tmp), fade)
-        dur = comp.duration()
-        if until_song and audio:
-            dur = max(dur, rl.audio_duration(audio) - audio_offset)
-        if dur <= 0:
-            raise SystemExit("Die Zeitleiste ist leer - zuerst Segmente anlegen.")
-        n_out = max(1, int(round(dur * fps)))
+    with tempfile.TemporaryDirectory(prefix="rl_export_", ignore_cleanup_errors=True) as tmp:
+        provider = ExportProvider(clips, size, spb, clocks, tmp)
+        try:
+            comp = Composer(segs, bpm, size, provider, fade)
+            dur = comp.duration()
+            if until_song and audio:
+                dur = max(dur, rl.audio_duration(audio) - audio_offset)
+            if dur <= 0:
+                raise SystemExit("Die Zeitleiste ist leer - zuerst Segmente anlegen.")
+            n_out = max(1, int(round(dur * fps)))
 
-        def gen():
-            for k in range(n_out):
-                yield np.ascontiguousarray(comp.render(k / fps)).tobytes()
-        rl.encode_frames(gen(), n_out, size[0], size[1], fps, out, audio, audio_offset, fade, progress)
+            def gen():
+                for k in range(n_out):
+                    yield np.ascontiguousarray(comp.render(k / fps)).tobytes()
+            rl.encode_frames(gen(), n_out, size[0], size[1], fps, out, audio, audio_offset, fade, progress)
+        finally:
+            provider.close()                    # vor dem Loeschen des Ordners (Windows: offene Datei = WinError 32)
     return {"out": out, "size": list(size), "fps": fps, "duration": round(n_out / fps, 3), "frames": n_out}

@@ -119,11 +119,36 @@ def read_frames(path, fps, w, h, gray=False, max_frames=None, vf_scale=None):
     return a.reshape(n, h, w) if gray else a.reshape(n, h, w, 3)
 
 
-def read_frames_memmap(path, fps, w, h, tmpdir, vf_scale=None, max_frames=None, start=0, count=None):
+class RawFrames:
+    """Frames aus einer Roh-Datei auf der Festplatte, einzeln gelesen (rgb24, n x h x w x 3).
+
+    Bewusst KEIN Speicher-Mapping (np.memmap): unter Windows laesst sich eine gemappte Datei nicht loeschen,
+    solange das Mapping offen ist (WinError 32) - das Aufraeumen nach dem Export wuerde scheitern.
+    """
+
+    def __init__(self, path, n, h, w, start=0, count=None):
+        self.path, self.h, self.w, self.start = path, h, w, start
+        self.n = max(0, n - start) if count is None else max(0, min(count, n - start))
+        self.size = h * w * 3
+        self._f = open(path, "rb")
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, i):
+        if not 0 <= i < self.n:
+            raise IndexError(i)
+        self._f.seek((self.start + i) * self.size)
+        return np.frombuffer(self._f.read(self.size), np.uint8).reshape(self.h, self.w, 3)
+
+    def close(self):
+        self._f.close()
+
+
+def read_frames_file(path, fps, w, h, tmpdir, vf_scale=None, max_frames=None, start=0, count=None):
     """Wie read_frames, aber auf die Festplatte statt in den Speicher (grosse Aufloesungen, z. B. 1080p-Export).
 
-    Gibt ein schreibgeschuetztes np.memmap (n, h, w, 3) zurueck; die Datei liegt in `tmpdir` und wird vom
-    Aufrufer mit dem Ordner entfernt.
+    Gibt RawFrames zurueck; die Datei liegt in `tmpdir`. Der Aufrufer ruft close() und entfernt dann den Ordner.
     """
     vf = "fps=%s," % fps + (vf_scale or "scale=%d:%d:flags=area" % (w, h))
     raw_path = os.path.join(tmpdir, "f%d.raw" % abs(hash((path, w, h, vf, max_frames, start))))
@@ -140,8 +165,7 @@ def read_frames_memmap(path, fps, w, h, tmpdir, vf_scale=None, max_frames=None, 
     n = os.path.getsize(raw_path) // (w * h * 3)
     if n == 0:
         raise SystemExit("Keine Frames lesbar in %s" % path)
-    mm = np.memmap(raw_path, dtype=np.uint8, mode="r", shape=(n, h, w, 3))
-    return mm[start:start + count] if count else mm[start:]
+    return RawFrames(raw_path, n, h, w, start, count)
 
 
 # ------------------------------------------------------------------------ Analyse
