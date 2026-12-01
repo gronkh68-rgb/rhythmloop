@@ -115,6 +115,7 @@ class Audio:
     def __init__(self, ws="auto"):
         self.pcm = None             # 16-Bit-Stereo-Mischung ab Zeitleisten-Null (Bytes)
         self.failed = None          # Fehlertext, falls es kein Audiogeraet gibt
+        self.last_prepare = 0.05    # gemessene Vorbereitungszeit (s) fuer einen nahtlosen Neustart
         self._n = 0
         if ws == "auto":
             try:
@@ -132,21 +133,27 @@ class Audio:
         self._n ^= 1
         return os.path.join(tempfile.gettempdir(), "rhythmloop_play_%d.wav" % self._n)
 
-    def play(self, t):
-        """True, wenn die Wiedergabe gestartet wurde."""
+    def play(self, t, ahead=0.0):
+        """Ab Zeitleisten-Zeit t (+ ahead) abspielen; ersetzt eine laufende Wiedergabe. True, wenn gestartet.
+
+        Die neue Datei wird geschrieben, WAEHREND der alte Ton noch laeuft, und erst dann umgeschaltet: so ist die
+        Luecke beim Neuansetzen (z. B. Lautstaerke geaendert) so kurz wie moeglich. `ahead` = erwartete Vorbereitungszeit,
+        damit der Ton an der Stelle einsetzt, an der das Bild dann ist.
+        """
         if not (self.available and self.pcm) or self.failed:
             return False
-        i = int(max(0.0, t) * RATE) * 4
+        t0 = time.perf_counter()
+        i = int(max(0.0, t + ahead) * RATE) * 4
         n = len(self.pcm) - i
         if n < 4:
             return False
         try:
-            self.ws.PlaySound(None, self.ws.SND_PURGE)
             path = self._tmp()
             with open(path, "wb") as fh:
                 fh.write(wav_header(n))
                 fh.write(memoryview(self.pcm)[i:])
-            self.ws.PlaySound(path, self.ws.SND_FILENAME | self.ws.SND_ASYNC)
+            self.ws.PlaySound(path, self.ws.SND_FILENAME | self.ws.SND_ASYNC)     # ersetzt den laufenden Ton
+            self.last_prepare = 0.5 * self.last_prepare + 0.5 * (time.perf_counter() - t0)
             return True
         except (RuntimeError, OSError) as e:  # z. B. kein Audiogeraet
             self.failed = str(e) or "Wiedergabe nicht möglich"
@@ -330,6 +337,9 @@ class App:
         self.song_band = None               # Band, aus dem Raster/Takt bestimmt wurden (all/bass)
         self.song_pcm = None                # Lied als int16 (n, 2), 44,1 kHz - Grundlage der Vorschau-Mischung
         self._aud_cache, self._audio_fp = {}, None
+        self._live_fp, self._live_t = None, 0.0
+        self._undo, self._redo, self._committed, self._pending, self._pending_t, self._mouse_down = [], [], None, None, 0.0, False
+        self.ask_ync, self.ask_yn = messagebox.askyesnocancel, messagebox.askyesno      # (in Tests ersetzbar)
         self.bass = None                    # (flux, zeiten) des Bassbereichs
         self.bass_abs = []                  # Bass-Hits in Liedzeit (s)
         self._bass_cache = None
@@ -376,6 +386,7 @@ class App:
         self.sens_var.trace_add("write", lambda *a: self._on_sens())
         self.band_var.trace_add("write", lambda *a: self._reanalyze_song())
         self._saved_snap = self._snapshot()
+        self._committed = self._capture()
         self._bind_keys()
         root.after(30, self._poll)
         root.after(16, self._tick)
@@ -473,6 +484,10 @@ class App:
         self.btn_clips.pack(side="left", padx=6)
         self.btn_open.pack(side="left", padx=(22, 6))
         self.btn_save.pack(side="left", padx=6)
+        self.btn_undo = self._btn(top, "Rückgängig", self.undo, bg=C["bg"])
+        self.btn_redo = self._btn(top, "Wiederholen", self.redo, bg=C["bg"])
+        self.btn_undo.pack(side="left", padx=(22, 6))
+        self.btn_redo.pack(side="left", padx=6)
         self.btn_export = self._btn(top, "Exportieren ...", self.export_dialog, primary=True, bg=C["bg"])
         self.btn_export.pack(side="right")
         self.rec = tk.Label(top, text="", fg=C["red"], bg=C["bg"], font=self.f_ui)
@@ -519,7 +534,7 @@ class App:
         self.vol_var.trace_add("write", lambda *a: self.lbl_volv.configure(text="%d" % round(self._vol() * 100)))
         self._label(f, "Gilt für Vorschau und Export. 100 = unverändert, 0 = stumm.", wraplength=280).pack(fill="x")
 
-        p, f = self._panel(left, "02 Clips", edge=C["cyan"])
+        p, f = self._panel(left, "02 Clips (Bibliothek)", edge=C["cyan"])
         p.pack(fill="x", pady=(0, 8))
         self.lst = tk.Listbox(f, bg=C["field"], fg=C["text"], selectbackground=C["cyan"], selectforeground=C["on_accent"],
                               font=self.f_small, relief="flat", highlightthickness=1, highlightbackground=C["line2"],
@@ -528,8 +543,9 @@ class App:
         self.lst.bind("<<ListboxSelect>>", lambda e: self._on_list_select())
         rowb = tk.Frame(f, bg=C["raised"])
         rowb.pack(fill="x", pady=(6, 0))
-        self._btn(rowb, "Entfernen", self.remove_clip, w=96, bg=C["raised"]).pack(side="left")
-        self._btn(rowb, "In Zeitleiste", self.add_selected_to_timeline, w=110, bg=C["raised"]).pack(side="left", padx=(6, 0))
+        self._btn(rowb, "Clip entfernen", self.remove_clip, w=118, bg=C["raised"]).pack(side="left")
+        self._btn(rowb, "Nochmal einsetzen", self.add_selected_to_timeline, w=140, bg=C["raised"]).pack(side="left", padx=(6, 0))
+        self._label(f, "Liste = alle geladenen Clips (×N = so oft in der Zeitleiste). Ein Clip darf beliebig oft in der Zeitleiste liegen.", wraplength=270).pack(fill="x", pady=(6, 0))
 
         p, f = self._panel(left, "03 Analyse", edge=C["cyan"])
         p.pack(fill="x")
@@ -677,6 +693,11 @@ class App:
         r.bind("<s>", guard(self.split_seg))
         r.bind("<S>", guard(self.split_seg))
         r.bind("<Control-d>", lambda e: (self.duplicate_seg(), "break")[1])
+        r.bind("<Control-z>", lambda e: (self.undo(), "break")[1])
+        r.bind("<Control-y>", lambda e: (self.redo(), "break")[1])
+        r.bind("<Control-Z>", lambda e: (self.redo(), "break")[1])          # Strg+Umschalt+Z
+        r.bind_all("<ButtonPress-1>", lambda e: setattr(self, "_mouse_down", True), add="+")
+        r.bind_all("<ButtonRelease-1>", lambda e: setattr(self, "_mouse_down", False), add="+")
         r.bind("<Control-s>", lambda e: (self.save_project(), "break")[1])
         r.bind("<Control-S>", lambda e: (self.save_project(save_as=True), "break")[1])
         r.bind("<Control-o>", lambda e: (self.open_project_dialog(), "break")[1])
@@ -764,10 +785,15 @@ class App:
     def add_clips(self, paths):
         """Clips in die Bibliothek laden UND hinten an die Video-Spur haengen (Reihenfolge wie hinzugefuegt)."""
         for p in paths:
-            c = Clip(p)
-            self.clips.append(c)
-            self._load_clip(c)
-            self.segs.append(cp.Seg(kind="clip", clip=len(self.clips) - 1, start=self._video_end(), length=SEG_DEFAULT_BEATS))
+            known = next((i for i, c in enumerate(self.clips) if os.path.abspath(c.path) == os.path.abspath(p)), None)
+            if known is None:
+                c = Clip(p)
+                self.clips.append(c)
+                self._load_clip(c)
+                known = len(self.clips) - 1
+            else:
+                self.set_status("%s ist schon in der Clip-Liste - als weiteres Segment in die Zeitleiste gelegt." % self.clips[known].name)
+            self.segs.append(cp.Seg(kind="clip", clip=known, start=self._video_end(), length=SEG_DEFAULT_BEATS))
         self._refresh_list()
         if self.sel is None and self.clips:
             self.select(0)
@@ -841,6 +867,23 @@ class App:
         if self.clip is None:
             return
         ci = self.sel
+        uses = [i for i, sg in enumerate(self.segs) if sg.kind == "clip" and sg.clip == ci]
+        if uses:                                    # der Clip liegt in der Zeitleiste: nicht stillschweigend alles loeschen
+            name = self.clips[ci].name
+            if self.sel_seg in uses:
+                ans = self.ask_ync("Clip entfernen", "„%s“ liegt %d× in der Zeitleiste.\n\n"
+                                   "Ja:  Clip UND alle %d Segmente entfernen\n"
+                                   "Nein:  nur das gewählte Segment entfernen (der Clip bleibt in der Liste)\n"
+                                   "Abbrechen:  nichts tun\n\nStrg+Z macht es rückgängig." % (name, len(uses), len(uses)))
+                if ans is None:
+                    return
+                if ans is False:
+                    self.delete_seg()
+                    return
+            elif not self.ask_yn("Clip entfernen", "„%s“ liegt %d× in der Zeitleiste.\n\nClip und alle %d Segmente entfernen?\n"
+                                 "(Ein einzelnes Segment entfernst du mit Entf, nachdem du es angeklickt hast. "
+                                 "Strg+Z macht alles rückgängig.)" % (name, len(uses), len(uses))):
+                return
         del self.clips[ci]
         self.segs = [sg for sg in self.segs if not (sg.kind == "clip" and sg.clip == ci)]   # seine Segmente entfallen mit
         for sg in self.segs:
@@ -858,7 +901,8 @@ class App:
         self.lst.delete(0, "end")
         for i, c in enumerate(self.clips):
             info = "%d Fr." % len(c.frames) if c.frames is not None else c.state
-            self.lst.insert("end", "%02d %s  [%s]" % (i + 1, c.name, info))
+            uses = sum(1 for sg in self.segs if sg.kind == "clip" and sg.clip == i)
+            self.lst.insert("end", "%02d %s  [%s]  ×%d" % (i + 1, c.name, info, uses))
         if self.sel is not None:
             self.lst.selection_clear(0, "end")
             self.lst.selection_set(self.sel)
@@ -1116,10 +1160,30 @@ class App:
         clips = [types.SimpleNamespace(path=c.path, ana=c.ana) for c in self.clips]
         return cp.build_mix(dur, song, self._vol(), 60.0 / self.bpm, self.segs, clips, self._aud_cache)
 
+    def _audio_fingerprint(self):
+        """Alles, was die Tonmischung beeinflusst - aendert es sich, muss die Mischung neu gebaut werden."""
+        return (round(self._vol(), 3), round(self.offset(), 4), round(self.bpm, 3), id(self.song_pcm), round(self.play_end(), 3),
+                tuple((s.clip, s.start, s.length, s.volume, s.fade_in, s.fade_out) for s in self.segs if s.kind == "clip" and s.audio))
+
+    def _live_audio_check(self):
+        """Waehrend der Wiedergabe: Hat sich die Mischung geaendert (z. B. Lautstaerke), den Ton neu ansetzen - ohne Pause/Play.
+
+        Erst nach 0,15 s ohne weitere Aenderung, sonst wuerde der Ton beim Ziehen des Reglers ständig neu starten.
+        """
+        fp = self._audio_fingerprint()
+        if fp == self._audio_fp:
+            self._live_fp = None
+            return
+        now = time.perf_counter()
+        if fp != self._live_fp:
+            self._live_fp, self._live_t = fp, now
+        elif now - self._live_t >= 0.15:
+            self._live_fp = None
+            self._start_audio(live=True)
+
     def _sync_audio(self, force=False):
         """Wiedergabe-Mischung neu bauen, wenn sich etwas Ton-relevantes geaendert hat (Lautstaerke, Segmente, BPM ...)."""
-        fp = (round(self._vol(), 3), round(self.offset(), 4), round(self.bpm, 3), id(self.song_pcm), round(self.play_end(), 3),
-              tuple((s.clip, s.start, s.length, s.volume, s.fade_in, s.fade_out) for s in self.segs if s.kind == "clip" and s.audio))
+        fp = self._audio_fingerprint()
         if not force and fp == self._audio_fp:
             return
         self._audio_fp = fp
@@ -1144,6 +1208,7 @@ class App:
         if not 0 <= ci < len(self.clips):
             return
         self.segs.append(cp.Seg(kind="clip", clip=ci, start=self._video_end() if start is None else start, length=length))
+        self._refresh_list()                                        # Nutzungszaehler (xN) in der Clip-Liste
         self.select_seg(len(self.segs) - 1)
 
     def add_selected_to_timeline(self):
@@ -1172,6 +1237,7 @@ class App:
         if i is None or i >= len(self.segs):
             return
         del self.segs[i]
+        self._refresh_list()
         self.select_seg(None)
         self._refresh_preview(force=True)
 
@@ -1193,6 +1259,7 @@ class App:
         second.start, second.length, second.trans, second.fade_in = b, seg.end - b, "none", 0.0
         seg.length, seg.fade_out = b - seg.start, 0.0
         self.segs.insert(i + 1, second)
+        self._refresh_list()
         self.select_seg(i + 1)
         self._refresh_preview(force=True)
 
@@ -1205,6 +1272,7 @@ class App:
         new.start = self._video_end() if seg.kind == "clip" else seg.end
         new.trans = "none"
         self.segs.append(new)
+        self._refresh_list()
         self.select_seg(len(self.segs) - 1)
         self._refresh_preview(force=True)
 
@@ -1591,14 +1659,21 @@ class App:
         self.btn_play.set_text("Pause")
         self._start_audio()
 
-    def _start_audio(self):
-        self.audio.stop()
-        self._sync_audio()
-        ok = self.audio.play(self.pos)
+    def _start_audio(self, live=False):
+        """Ton starten. live=True: Wiedergabe laeuft schon - Mischung neu bauen und an der aktuellen Stelle neu ansetzen.
+        Die Bild-Uhr (clock0) laeuft dabei unveraendert weiter."""
+        if live:
+            self._sync_audio()
+            ok = self.audio.play(time.perf_counter() - self.clock0, ahead=self.audio.last_prepare)
+        else:
+            self.audio.stop()
+            self._sync_audio()
+            ok = self.audio.play(self.pos)
         if not ok and self.audio.failed and not getattr(self, "_warned_audio", False):
             self._warned_audio = True
             self.set_status("Kein Ton: %s - Vorschau läuft ohne Ton weiter." % self.audio.failed, warn=True)
-        self.clock0 = time.perf_counter() - self.pos
+        if not live:
+            self.clock0 = time.perf_counter() - self.pos
 
     def pause(self):
         self.playing = False
@@ -1635,6 +1710,10 @@ class App:
         self.lbl_time.configure(text="T+%s  TAKT %d.%d" % (fmt_time(self.pos), bi // self.bar + 1, bi % self.bar + 1))
         self.rec.configure(text="█ REC" if self.exporting and int(time.time() * 2) % 2 == 0 else "")
         self._tick_n += 1
+        if self.playing and self._tick_n % 5 == 0:
+            self._live_audio_check()
+        if self._tick_n % 6 == 0:
+            self._undo_tick()
         if self._tick_n % 30 == 0:
             self._housekeeping()
         self.root.after(16, self._tick)
@@ -2002,6 +2081,118 @@ class App:
         if getattr(self, "_was_playing", False):
             self.play()
 
+    # ---------------------------------------------------------------- Rueckgaengig / Wiederholen (Strg+Z / Strg+Y)
+    def _capture(self):
+        """Bearbeitbarer Zustand: Clip-Objekte samt Einstellungen, Segmente, BPM/Versatz/Lautstaerke/Format.
+
+        Das Lied selbst (Datei, Analyse) gehoert NICHT dazu - es laesst sich nicht rueckgaengig machen.
+        Automatisch berechnete Werte (Beats pro Loop bei aktiver Automatik) zaehlen nicht zur Signatur, damit
+        das Nachladen eines Clips keinen Verlaufsschritt erzeugt.
+        """
+        clips = [(c, dict(bpl=c.bpl, bpl_auto=c.bpl_auto, anchor=c.anchor, snap=c.snap, pingpong=c.pingpong,
+                          reverse=c.reverse, shift=c.shift, ref=c.ref, auto_mode=c.auto_mode)) for c in self.clips]
+        segs = [s.to_dict() for s in self.segs]
+        vars_ = dict(bpm=round(self.bpm, 3), adj=round(self.offset_adj, 4), vol=round(self._vol() * 100.0, 1),
+                     aspect=self.aspect_var.get(), res=self.res_var.get(), fps=self.fps_var.get(), fade=round(self._fade(), 2))
+        sig = (tuple(id(c) for c, _ in clips),
+               tuple((p["bpl_auto"], None if p["bpl_auto"] else p["bpl"], p["anchor"], p["snap"], p["pingpong"], p["reverse"],
+                      p["shift"], p["ref"], p["auto_mode"]) for _, p in clips),
+               tuple(tuple(sorted(d.items())) for d in segs), tuple(sorted(vars_.items())))
+        return {"sig": sig, "clips": clips, "segs": segs, "vars": vars_}
+
+    def _undo_reset(self):
+        """Verlauf leeren (z. B. nach dem Oeffnen eines Projekts)."""
+        self._undo, self._redo, self._pending = [], [], None
+        self._committed = self._capture()
+
+    def _undo_tick(self, force=False):
+        """Aenderungen automatisch als Verlaufsschritt festhalten - gebuendelt: erst wenn 0,4 s Ruhe ist und keine
+        Maustaste gedrueckt (Ziehen, Reglerbewegen, Tippen = EIN Schritt)."""
+        cur = self._capture()
+        if cur["sig"] == self._committed["sig"]:
+            self._pending = None
+            return
+        now = time.perf_counter()
+        if not force:
+            if self._drag is not None or self._mouse_down:
+                self._pending = None
+                return
+            if self._pending != cur["sig"]:
+                self._pending, self._pending_t = cur["sig"], now
+                return
+            if now - self._pending_t < 0.4:
+                return
+        self._undo.append(self._committed)
+        del self._undo[:-200]
+        self._redo.clear()
+        self._committed, self._pending = cur, None
+
+    @staticmethod
+    def _describe_change(a, b):
+        """Kurze Beschreibung, was zwischen zwei Zustaenden anders ist (fuer die Statusmeldung)."""
+        if len(a["clips"]) != len(b["clips"]):
+            return "Clip hinzugefügt" if len(b["clips"]) > len(a["clips"]) else "Clip entfernt"
+        if len(a["segs"]) != len(b["segs"]):
+            return "Segment hinzugefügt" if len(b["segs"]) > len(a["segs"]) else "Segment entfernt"
+        if a["segs"] != b["segs"]:
+            return "Segment geändert"
+        if [p for _, p in a["clips"]] != [p for _, p in b["clips"]]:
+            return "Clip-Rhythmus geändert"
+        for k, name in (("bpm", "BPM"), ("vol", "Lautstärke"), ("adj", "Versatz")):
+            if a["vars"][k] != b["vars"][k]:
+                return name + " geändert"
+        return "Einstellung geändert"
+
+    def _restore(self, st):
+        v = st["vars"]
+        self.bpm_var.set(v["bpm"])
+        self.vol_var.set(v["vol"])
+        self.aspect_var.set(v["aspect"])
+        self.res_var.set(v["res"])
+        self.fps_var.set(v["fps"])
+        self.fade_var.set(v["fade"])
+        self.offset_adj = v["adj"]
+        self.clips = [c for c, _ in st["clips"]]
+        for c, p in st["clips"]:
+            for k, val in p.items():
+                setattr(c, k, val)
+            c.rebuild()
+        self.segs = [cp.Seg.from_dict(d) for d in st["segs"]]
+        self.sel = min(self.sel, len(self.clips) - 1) if self.clips and self.sel is not None else (0 if self.clips else None)
+        self.sel_seg = None
+        self._refresh_list()
+        self._layout_tiles()
+        self._update_song_info()
+        self._load_seg_ui()
+        self._load_opts()
+        self._after_timing_change()
+
+    def undo(self):
+        self._undo_tick(force=True)                 # die letzte (noch nicht gebuendelte) Aenderung zaehlt als eigener Schritt
+        if not self._undo:
+            self.set_status("Nichts zum Rückgängigmachen.")
+            return False
+        cur = self._capture()
+        target = self._undo.pop()
+        self._redo.append(cur)
+        self._restore(target)
+        self._committed, self._pending = self._capture(), None
+        self.set_status("Rückgängig: %s (Strg+Y = wiederholen)" % self._describe_change(cur, target))
+        return True
+
+    def redo(self):
+        self._undo_tick(force=True)
+        if not self._redo:
+            self.set_status("Nichts zum Wiederholen.")
+            return False
+        cur = self._capture()
+        target = self._redo.pop()
+        self._undo.append(cur)
+        self._restore(target)
+        self._committed, self._pending = self._capture(), None
+        self.set_status("Wiederholt: %s" % self._describe_change(cur, target))
+        return True
+
     # ---------------------------------------------------------------- Projekte (zum spaeter Weiterbearbeiten)
     def _fade(self):
         try:
@@ -2114,6 +2305,7 @@ class App:
         self._layout_tiles()
         self._redraw_tl()
         self._load_opts()
+        self._undo_reset()
 
     def load_project(self, path):
         try:
@@ -2200,6 +2392,7 @@ class App:
         self.project_path = path
         self._remember(path)
         self._pending_snapshot = True
+        self._undo_reset()
         self._update_title()
         if missing:
             self.set_status("Projekt geöffnet - FEHLENDE DATEIEN: %s (Ordner verschoben? Clips neu hinzufügen)" % ", ".join(missing), warn=True)
@@ -2404,6 +2597,159 @@ def selftest(app, ffmpeg_out):
     assert app.pos > 0.8, "Wiedergabe lief nicht (pos=%.2f)" % app.pos
     assert len(shown) >= 3, "Programm-Vorschau zeigt keine wechselnden Bilder: %s" % shown
     app.seek(0.0)
+
+    # ---- 2b) Lautstaerke WAEHREND der Wiedergabe: Ton setzt nahtlos neu an, ohne Pause/Play
+    class FakeWS:                                                  # Attrappe fuer winsound: merkt sich jede abgespielte Datei
+        SND_PURGE, SND_FILENAME, SND_ASYNC, SND_MEMORY = 0x40, 0x20000, 1, 4
+
+        def __init__(self):
+            self.plays = []
+
+        def PlaySound(self, sound, flags):
+            if sound is None:
+                return
+            with wave.open(sound, "rb") as w:
+                data = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768.0
+            self.plays.append((len(data) // 2, float(np.sqrt(np.mean(np.square(data))))))
+
+    real_audio, fake = app.audio, FakeWS()
+    app.audio = Audio(fake)
+    app.vol_var.set(100)
+    app._sync_audio(force=True)
+    assert app.audio.pcm, "Mischung fuer die Wiedergabe fehlt"
+    app.seek(0.0)
+    app.play()
+    pump(0.5)
+    assert len(fake.plays) == 1, "Wiedergabe startet genau einmal: %d" % len(fake.plays)
+    pump(0.6)
+    assert len(fake.plays) == 1, "ohne Aenderung darf der Ton nicht neu ansetzen"
+    first, pos_before = fake.plays[-1], app.pos
+    app.vol_var.set(40)                                            # Regler waehrend der Wiedergabe
+    pump(until=lambda: len(fake.plays) > 1, timeout=5)
+    second = fake.plays[-1]
+    assert app.playing, "Wiedergabe darf nicht stoppen"
+    assert abs(second[1] / first[1] - 0.4) < 0.1, "neue Lautstaerke nicht in der neuen Wiedergabe: %.2f" % (second[1] / first[1])
+    start_t = (len(app.audio.pcm) // 4 - second[0]) / cp.RATE      # an welcher Zeitleisten-Stelle setzt der neue Ton ein?
+    assert pos_before <= start_t <= app.pos + 0.5, "Ton setzt an falscher Stelle ein: %.2f (Bild bei %.2f)" % (start_t, app.pos)
+    assert app.pos > pos_before, "Bild lief nicht weiter"
+    n_plays = len(fake.plays)
+    for v in (30, 35, 45, 20, 60):                                 # Regler ziehen: nur EIN Neustart am Ende
+        app.vol_var.set(v)
+        pump(0.04)
+    pump(until=lambda: len(fake.plays) > n_plays, timeout=5)
+    pump(0.5)
+    assert len(fake.plays) == n_plays + 1, "Reglerziehen: %d statt 1 Neustart" % (len(fake.plays) - n_plays)
+    app.pause()
+    app.audio, _ = real_audio, app.vol_var.set(100)
+    app.seek(0.0)
+
+    # ---- 2c) Rueckgaengig / Wiederholen (Strg+Z / Strg+Y) und Bibliothek vs. Zeitleiste
+    app.select_seg(None)
+    app._undo_tick(force=True)
+    base_sig, base_depth = app._capture()["sig"], len(app._undo)
+    ppb0 = app.tl.winfo_width() / app._view()[1] * spb
+
+    # Segment loeschen -> rueckgaengig -> wiederholen
+    n = len(app.segs)
+    app.select_seg(1)
+    app.delete_seg()
+    assert len(app.segs) == n - 1
+    assert app.undo() and len(app.segs) == n and app._capture()["sig"] == base_sig, "Undo: Loeschen"
+    assert app.redo() and len(app.segs) == n - 1, "Redo"
+    assert app.undo() and app._capture()["sig"] == base_sig
+    assert len(app._undo) == base_depth, "Verlauf waechst nach Undo nicht weiter: %d statt %d" % (len(app._undo), base_depth)
+
+    # Ein Ziehen = EIN Schritt (auch mit vielen Mausbewegungen)
+    app.select_seg(None)
+    app._undo_tick(force=True)
+    d0 = len(app._undo)
+    start0 = app.segs[1].start
+    item1 = next(it for it in app._tl_items if it[4] == 1)
+    cx, cy = (item1[0] + item1[2]) / 2, (item1[1] + item1[3]) / 2
+    app._tl_press(ev(cx, cy))
+    for k in range(1, 8):
+        app._tl_drag(ev(cx + k * 0.6 * ppb0, cy))
+        pump(0.02)
+    app._tl_release(ev(cx, cy))
+    app._undo_tick(force=True)
+    assert app.segs[1].start != start0 and len(app._undo) == d0 + 1, "Ziehen muss EIN Verlaufsschritt sein (%d)" % (len(app._undo) - d0)
+    assert app.undo() and app.segs[1].start == start0, "Undo nach Ziehen"
+    assert app.redo() and app.segs[1].start != start0
+    assert app.undo()
+
+    # Tippen im Text: mehrere schnelle Aenderungen = EIN Schritt; Hinzufuegen ist ein eigener Schritt
+    app.pos = tt(2.0)
+    app.add_text()
+    pump(0.7)
+    ti = app.sel_seg
+    for txt in ("A", "AB", "ABC", "ABCD"):
+        app.s_text.delete("1.0", "end")
+        app.s_text.insert("1.0", txt)
+        app._apply_seg()
+    pump(0.7)
+    assert app.segs[ti].text == "ABCD"
+    assert app.undo() and app.segs[ti].text == "Text", "Tippen: ein Undo muss den ganzen Text zuruecknehmen"
+    assert app.undo() and not any(sg.kind == "text" for sg in app.segs), "Undo: Text-Segment entfernen"
+    assert app._capture()["sig"] == base_sig
+
+    # BPM und Lautstaerke
+    app.bpm_var.set(100.0)
+    pump(0.7)
+    assert app.undo() and abs(app.bpm - 128.0) < 1e-6, "Undo: BPM"
+    assert app.redo() and abs(app.bpm - 100.0) < 1e-6
+    assert app.undo() and abs(app.bpm - 128.0) < 1e-6
+
+    # Bibliothek vs. Zeitleiste: derselbe Clip mehrfach, gezieltes Entfernen, nichts geht ungefragt verloren
+    ca = app.clips[0]
+    app.select(0)
+    app.add_selected_to_timeline()                                  # 'Nochmal einsetzen'
+    pump(0.7)
+    uses = lambda: [i for i, sg in enumerate(app.segs) if sg.kind == "clip" and sg.clip == 0]     # noqa: E731
+    assert len(uses()) == 2 and len(app.clips) == 2, "Nochmal einsetzen legt kein zweites Segment an"
+    assert "×2" in app.lst.get(0), "Liste zeigt die Nutzung nicht: %r" % app.lst.get(0)
+    n_clips, n_segs = len(app.clips), len(app.segs)
+    app.add_clips([g1])                                             # dieselbe Datei nochmal: KEIN zweiter Listeneintrag
+    assert len(app.clips) == n_clips and len(app.segs) == n_segs + 1 and len(uses()) == 3, "doppelter Listeneintrag"
+    assert app.undo() and len(uses()) == 2
+    # 'Abbrechen': nichts passiert
+    app.select_seg(uses()[0])
+    app.ask_ync = lambda *a, **k: None
+    app.remove_clip()
+    assert len(app.clips) == 2 and len(uses()) == 2, "Abbrechen darf nichts entfernen"
+    # 'Nein': nur das gewaehlte Segment, der Clip bleibt in der Liste
+    app.ask_ync = lambda *a, **k: False
+    app.remove_clip()
+    assert len(app.clips) == 2 and len(uses()) == 1, "Nur-Segment-Entfernen: %d Segmente" % len(uses())
+    assert app.undo() and len(uses()) == 2
+    # 'Ja': Clip UND alle Segmente - rueckgaengig stellt dasselbe Clip-Objekt samt Segmenten wieder her
+    app.select_seg(uses()[0])
+    app.ask_ync = lambda *a, **k: True
+    other_segs = sum(1 for sg in app.segs if sg.kind == "clip" and sg.clip == 1)              # Segmente des anderen Clips
+    assert other_segs >= 1
+    app.remove_clip()
+    assert len(app.clips) == 1 and ca not in app.clips, "Ja: Clip muss aus der Liste verschwinden"
+    assert sum(1 for sg in app.segs if sg.kind == "clip") == other_segs and all(sg.clip == 0 for sg in app.segs if sg.kind == "clip"), \
+        "Ja: alle Segmente des Clips muessen weg sein, die des anderen Clips bleiben (Index nachgezogen)"
+    assert app.undo()
+    assert app.clips[0] is ca and ca.ready and len(uses()) == 2, "Undo muss denselben (schon geladenen) Clip wiederherstellen"
+    assert app.redo() and ca not in app.clips
+    assert app.undo() and app.clips[0] is ca
+    # Clip ohne Segment: entfernen ohne Rueckfrage
+    app.ask_ync = app.ask_yn = lambda *a, **k: (_ for _ in ()).throw(AssertionError("unerwartete Rueckfrage"))
+    for i in reversed(uses()):
+        del app.segs[i]
+    app.select(0)
+    app.remove_clip()
+    assert ca not in app.clips
+    assert app.undo()
+    # zurueck auf den Ausgangszustand
+    while len(app._undo) > base_depth:
+        assert app.undo()
+    assert app._capture()["sig"] == base_sig, "Verlauf fuehrt nicht auf den Ausgangszustand zurueck"
+    app.ask_ync, app.ask_yn = messagebox.askyesnocancel, messagebox.askyesno
+    assert app.redo(), "Wiederholen nach dem Zurueckrollen muss moeglich sein"
+    assert app.undo()
+    assert app._capture()["sig"] == base_sig
 
     # ---- 3) Segmente mit der Maus bedienen: verschieben (rastet auf Beats), Kanten ziehen, Nachbarn blockieren
     W = app.tl.winfo_width()
