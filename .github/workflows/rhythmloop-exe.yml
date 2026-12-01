@@ -1,0 +1,77 @@
+name: RhythmLoop Windows-EXE
+
+# Baut RhythmLoop.exe (PyInstaller, ffmpeg eingebaut), testet sie und legt sie als Download ab.
+# - Jeder Push: Artefakt "RhythmLoop-win64" (Actions-Lauf -> Artifacts)
+# - Tag "v*" (z. B. v1.0.0): zusaetzlich ein GitHub-Release mit ZIP + SHA256
+on:
+  push:
+    branches:
+      - "**"          # ohne "branches" laeuft ein Workflow mit "tags" NICHT bei Branch-Pushes
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # nur fuer das Release bei Tags
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Abhaengigkeiten (feste Versionen)
+        run: pip install numpy==2.2.6 pyinstaller==6.11.1 imageio-ffmpeg==0.6.0 pillow==11.1.0
+
+      - name: ffmpeg-Pfad (aus imageio-ffmpeg, fest gepinnt)
+        run: echo "RHYTHMLOOP_FFMPEG_SRC=$(python -c 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())')" >> "$GITHUB_ENV"
+
+      - name: Unit-Tests
+        run: RHYTHMLOOP_FFMPEG="$RHYTHMLOOP_FFMPEG_SRC" python -m unittest -v test_rhythmloop
+
+      - name: EXE bauen
+        run: pyinstaller --noconfirm --clean rhythmloop.spec
+
+      - name: "Rauchtest der fertigen EXE (nutzt das eingebaute ffmpeg)"
+        run: python smoke_exe.py dist/RhythmLoop.exe "$RHYTHMLOOP_FFMPEG_SRC"
+
+      - name: ZIP + Pruefsumme
+        run: |
+          mkdir pkg && cp dist/RhythmLoop.exe pkg/
+          cat > pkg/LIESMICH.txt <<'TXT'
+          RhythmLoop - Braindance-Editor fuer Rhythmus-Videos
+
+          Start: RhythmLoop.exe doppelklicken. Es oeffnet sich ein Konsolenfenster und der Browser.
+          Beenden: Konsolenfenster schliessen.
+
+          Windows meldet beim ersten Start evtl. "Unbekannter Herausgeber" (SmartScreen), weil die
+          Datei nicht signiert ist: "Weitere Informationen" -> "Trotzdem ausfuehren".
+          Alles laeuft lokal auf deinem Rechner, es werden keine Dateien hochgeladen.
+
+          Enthaelt FFmpeg (GPL, https://ffmpeg.org) ueber das Python-Paket imageio-ffmpeg.
+          TXT
+          python -c "import shutil;shutil.make_archive('RhythmLoop-win64','zip','pkg')"
+          sha256sum RhythmLoop-win64.zip | tee RhythmLoop-win64.zip.sha256
+          ls -la dist RhythmLoop-win64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RhythmLoop-win64
+          path: |
+            RhythmLoop-win64.zip
+            RhythmLoop-win64.zip.sha256
+            dist/RhythmLoop.exe
+          if-no-files-found: error
+
+      - name: Release (nur bei Tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" RhythmLoop-win64.zip RhythmLoop-win64.zip.sha256 --title "RhythmLoop ${GITHUB_REF_NAME#v}" --notes "Windows-EXE (64 Bit). Entpacken, RhythmLoop.exe starten. SHA256 siehe .sha256-Datei."
