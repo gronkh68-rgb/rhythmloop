@@ -27,6 +27,8 @@ import compose as cp
 import dnd
 import effects as fxm
 import rhythmloop as rl
+import updater
+from version import __version__ as VERSION
 
 # ----------------------------------------------------------------- Designsystem "DEUKRO Cyber"
 C = dict(bg="#05060b", panel="#0b0d14", raised="#10131c", field="#0b0e16", line="#2a2d12", line2="#3a3d18",
@@ -318,7 +320,7 @@ class PreviewProvider:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("RhythmLoop  //  BD-Editor")
+        root.title("RhythmLoop  //  BD-Editor  v%s" % VERSION)
         root.configure(bg=C["bg"])
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry("%dx%d" % (min(1440, sw - 40), min(900, sh - 90)))
@@ -383,6 +385,8 @@ class App:
         self._band, self._loopdrag, self._pvdrag = None, None, None
         self._onset_cache = None
         self._autosave_t = time.time()
+        self.install_fn, self.exit_fn = updater.install, self._exit_for_update      # (in Tests ersetzbar)
+        self._update_busy = False
         self._text_cache, self.prog, self.pv_size = {}, None, (640, 360)
         self._pv_key, self._pv_t, self.s_lock, self._was_playing = None, 0.0, False, False
         self.provider = PreviewProvider(self)
@@ -502,7 +506,7 @@ class App:
         logo.create_polygon(0, 0, 190, 0, 176, 34, 0, 34, fill=C["accent"], outline=C["accent"])
         logo.create_text(14, 17, text="RHYTHMLOOP", anchor="w", fill=C["on_accent"], font=self.f_logo)
         logo.pack(side="left")
-        tk.Label(top, text=" BD // EDITOR ", fg=C["cyan"], bg=C["bg"], font=self.f_ui, highlightthickness=1,
+        tk.Label(top, text=" BD // EDITOR  v%s " % VERSION, fg=C["cyan"], bg=C["bg"], font=self.f_ui, highlightthickness=1,
                  highlightbackground=C["cyan"]).pack(side="left", padx=14)
         self.btn_song = self._btn(top, "Lied laden", self.load_song_dialog, bg=C["bg"])
         self.btn_clips = self._btn(top, "Clips hinzufügen", self.add_clips_dialog, bg=C["bg"])
@@ -516,6 +520,8 @@ class App:
         self.btn_redo = self._btn(top, "Wiederholen", self.redo, bg=C["bg"])
         self.btn_undo.pack(side="left", padx=(22, 6))
         self.btn_redo.pack(side="left", padx=6)
+        self.btn_update = self._btn(top, "Updates", lambda: self.check_updates(manual=True), bg=C["bg"])
+        self.btn_update.pack(side="left", padx=(22, 6))
         self.btn_export = self._btn(top, "Exportieren ...", self.export_dialog, primary=True, bg=C["bg"])
         self.btn_export.pack(side="right")
         self.rec = tk.Label(top, text="", fg=C["red"], bg=C["bg"], font=self.f_ui)
@@ -2870,7 +2876,7 @@ class App:
 
     def _update_title(self):
         name = os.path.basename(self.project_path) if self.project_path else "Neues Projekt"
-        self.root.title("RhythmLoop  //  BD-Editor  -  %s%s" % (name, " *" if self.is_dirty() else ""))
+        self.root.title("RhythmLoop  //  BD-Editor  v%s  -  %s%s" % (VERSION, name, " *" if self.is_dirty() else ""))
 
     # ---- Automatische Sicherung
     def _autosave_path(self):
@@ -2954,6 +2960,146 @@ class App:
         elif done:
             self.set_status("Abgelegt: %s." % " + ".join(done))
         return cl
+
+    # ---- Updates (GitHub-Releases)
+    def _can_install(self):
+        return updater.is_frozen() and sys.platform == "win32" and updater.can_write(updater.app_dir())
+
+    def auto_update_check(self):
+        """Beim Start (hoechstens alle 12 Stunden, abschaltbar): leise nach einer neueren Version schauen."""
+        st = self._settings
+        if not st.get("auto_update", True) or os.environ.get("RHYTHMLOOP_NO_UPDATE"):
+            return
+        if time.time() - float(st.get("last_update_check", 0) or 0) < 12 * 3600:
+            return
+        self.check_updates(manual=False)
+
+    def check_updates(self, manual=False, opener=None):
+        """Im Hintergrund fragen, ob es ein neueres Release gibt; manual: auch "aktuell"/Fehler melden."""
+        if self._update_busy:
+            return
+        self._update_busy = True
+        if manual:
+            self.set_status("Suche nach Updates ...")
+        kw = {"opener": opener} if opener else {}
+
+        def done(res):
+            self._update_busy = False
+            self._settings["last_update_check"] = time.time()
+            save_settings(self._settings)
+            kind, val = res
+            if kind == "err":
+                if manual:
+                    self.set_status("Update-Suche fehlgeschlagen: %s" % val, warn=True)
+                return
+            if val is None:
+                if manual:
+                    self.set_status("RhythmLoop ist aktuell (Version %s)." % VERSION)
+                return
+            if not manual and val["tag"] == self._settings.get("skip_update"):
+                return
+            self.update_dialog(val)
+        self._run_async(lambda: updater.check(VERSION, **kw), done)
+
+    def update_dialog(self, info):
+        d = tk.Toplevel(self.root)
+        d.title("Update verfügbar")
+        d.configure(bg=C["raised"])
+        d.transient(self.root)
+        d.grab_set()
+        self._update_dlg = d
+        pad = dict(padx=14, pady=4)
+        tk.Label(d, text="// UPDATE VERFÜGBAR", fg=C["accent"], bg=C["raised"], font=self.f_head).grid(row=0, column=0, columnspan=2, sticky="w", **pad)
+        self._label(d, "Installiert: v%s     Neu: %s" % (VERSION, info["tag"]), dim=False).grid(row=1, column=0, columnspan=2, sticky="w", **pad)
+        txt = tk.Text(d, height=9, width=64, wrap="word", bg=C["field"], fg=C["text"], relief="flat", font=self.f_small, highlightthickness=1,
+                      highlightbackground=C["line2"])
+        txt.insert("1.0", (info.get("notes") or "Keine Versionshinweise.")[:2500])
+        txt.configure(state="disabled")
+        txt.grid(row=2, column=0, columnspan=2, sticky="ew", **pad)
+        can = self._can_install() and bool(info.get("zip_url") and info.get("sha_url"))
+        why = "" if can else ("Automatisch installieren geht nur in der Windows-EXE" if not updater.is_frozen() else
+                              "Der Programmordner ist nicht beschreibbar oder das Release hat keine Prüfsumme - bitte von der Release-Seite laden.")
+        info_lbl = tk.Label(d, text=why or "Das Update wird geladen, per SHA256-Prüfsumme geprüft und installiert; danach startet RhythmLoop neu. "
+                            "Projekte und Einstellungen bleiben unberührt.", fg=C["dim"], bg=C["raised"], font=self.f_small, wraplength=520, justify="left", anchor="w")
+        info_lbl.grid(row=3, column=0, columnspan=2, sticky="w", **pad)
+        bar = tk.Canvas(d, height=10, bg=C["field"], highlightthickness=1, highlightbackground=C["line2"])
+        bar.grid(row=4, column=0, columnspan=2, sticky="ew", **pad)
+        auto = tk.BooleanVar(value=bool(self._settings.get("auto_update", True)))
+
+        def toggle():
+            self._settings["auto_update"] = bool(auto.get())
+            save_settings(self._settings)
+        self._check(d, "Beim Start automatisch nach Updates suchen", auto, toggle).grid(row=5, column=0, columnspan=2, sticky="w", **pad)
+        row = tk.Frame(d, bg=C["raised"])
+        row.grid(row=6, column=0, columnspan=2, sticky="e", **pad)
+        btns = []
+
+        def skip():
+            self._settings["skip_update"] = info["tag"]
+            save_settings(self._settings)
+            d.destroy()
+
+        def release_page():
+            import webbrowser
+            if info.get("page", "").startswith("https://github.com/"):
+                webbrowser.open(info["page"])
+
+        def go():
+            for b in btns:
+                b.set_enabled(False)
+            self.start_update(info, bar, info_lbl, d, btns)
+        btns.append(self._btn(row, "Später", d.destroy, w=90, bg=C["raised"]))
+        btns.append(self._btn(row, "Version überspringen", skip, w=170, bg=C["raised"]))
+        btns.append(self._btn(row, "Release-Seite", release_page, w=120, bg=C["raised"]))
+        self.btn_install = self._btn(row, "Installieren + neu starten", go, primary=True, w=210, bg=C["raised"])
+        self.btn_install.set_enabled(can)
+        btns.append(self.btn_install)
+        for b in btns:
+            b.pack(side="left", padx=4)
+        return d
+
+    def start_update(self, info, bar=None, lbl=None, dlg=None, btns=(), opener=None):
+        """Update laden, pruefen, entpacken, dann Skript starten und beenden."""
+        if not self._confirm_discard():                 # ungespeicherte Aenderungen: erst fragen
+            for b in btns:
+                b.set_enabled(True)
+            return False
+        kw = {"opener": opener} if opener else {}
+
+        def prog(got, total):
+            def ui():
+                if bar is not None and total:
+                    bar.delete("all")
+                    bar.create_rectangle(0, 0, bar.winfo_width() * got / total, 10, fill=C["green"], width=0)
+                if lbl is not None:
+                    lbl.configure(text="Lade Update ... %d %%" % (100 * got // total) if total else "Lade Update ...")
+            self._post(ui)
+
+        def done(res):
+            kind, val = res
+            if kind == "err":
+                if lbl is not None:
+                    lbl.configure(text="Update fehlgeschlagen: %s" % val, fg=C["red"])
+                self.set_status("Update fehlgeschlagen: %s" % val, warn=True)
+                for b in btns:
+                    b.set_enabled(True)
+                return
+            work, src = val
+            try:
+                self.install_fn(work, src)
+            except Exception as e:  # noqa: BLE001
+                self.set_status("Update konnte nicht gestartet werden: %s" % e, warn=True)
+                return
+            self.exit_fn()
+        if lbl is not None:
+            lbl.configure(text="Lade Update ...")
+        self._run_async(lambda: updater.prepare(info, progress=prog, **kw), done)
+        return True
+
+    def _exit_for_update(self):
+        self.audio.stop()
+        self.clear_autosave()
+        self.root.destroy()
 
     # ---- Auto-Schnitt
     def run_autocut(self, clip_ids, start, end, grid="bar", step=1, order="seq", track=0, trans="none", trans_beats=1.0,
@@ -3347,6 +3493,7 @@ def selftest(app, ffmpeg_out):
     """Treibt das echte Fenster programmatisch wie ein Mensch. Wirft AssertionError bei Fehlern."""
     import shutil
     import tempfile
+    import updater as up_
     tmp = tempfile.mkdtemp(prefix="rl_selftest_")
     os.environ["APPDATA"] = tmp          # Einstellungen des Selbsttests nicht in die echten schreiben
     app._settings = {}
@@ -4167,6 +4314,102 @@ def selftest(app, ffmpeg_out):
         pump(0.3)
         pump(until=ready)
         assert any(os.path.abspath(c.path) == os.path.abspath(g3) for c in app.clips), "Datei per WM_DROPFILES nicht angenommen"
+
+    # ---- 12) Updates: Release finden, Dialog, Pruefsumme, Installation anstossen (ohne echtes Netz)
+    import hashlib
+    import io
+    import json as _json
+    import zipfile
+    assert ("v" + VERSION) in app.root.title(), "Version im Fenstertitel"
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("RhythmLoop/RhythmLoop.exe", b"MZ-neu")
+        zf.writestr("RhythmLoop/_internal/x.dll", b"d")
+    zdata = zbuf.getvalue()
+    zurl = "https://github.com/o/r/releases/download/v99.0.0/RhythmLoop-win64.zip"
+
+    class Rsp(io.BytesIO):
+        def __init__(self, data, url):
+            super().__init__(data)
+            self.headers, self._u = {"Content-Length": str(len(data))}, url
+
+        def geturl(self):
+            return self._u
+
+    def make_net(tag, sha=None):
+        rel = _json.dumps({"tag_name": tag, "name": tag, "body": "Neu: Test", "html_url": "https://github.com/o/r/releases/tag/" + tag,
+                           "assets": [{"name": "RhythmLoop-win64.zip", "browser_download_url": zurl, "size": len(zdata)},
+                                      {"name": "RhythmLoop-win64.zip.sha256", "browser_download_url": zurl + ".sha256", "size": 87}]}).encode()
+        hv = sha or hashlib.sha256(zdata).hexdigest()
+        routes = {"https://api.github.com/repos/%s/releases/latest" % up_.REPO: rel, zurl: zdata, zurl + ".sha256": (hv + " *RhythmLoop-win64.zip\n").encode()}
+        return lambda url, timeout=20: Rsp(routes[url], url)
+
+    shown = []
+    real_dialog = app.update_dialog
+    app.update_dialog = lambda info: shown.append(info)
+    app._settings.pop("skip_update", None)
+    app.check_updates(manual=True, opener=make_net("v99.0.0"))
+    pump(until=lambda: shown and not app._update_busy)
+    assert shown[0]["tag"] == "v99.0.0" and shown[0]["notes"] == "Neu: Test", "neueres Release gefunden"
+    shown.clear()
+    app.check_updates(manual=True, opener=make_net("v" + VERSION))
+    pump(until=lambda: not app._update_busy)
+    assert not shown and "aktuell" in app.status.cget("text"), "gleiche Version: kein Dialog, Meldung 'aktuell'"
+    app.check_updates(manual=False, opener=make_net("v1.0.0"))
+    pump(until=lambda: not app._update_busy)
+    assert not shown, "aeltere Version: nichts anzeigen"
+
+    def offline(url, timeout=20):
+        raise OSError("kein Netz")
+    app.check_updates(manual=True, opener=offline)
+    pump(until=lambda: not app._update_busy)
+    assert "fehlgeschlagen" in app.status.cget("text") and not shown, "Netzfehler wird gemeldet, kein Absturz"
+    app._settings["skip_update"] = "v99.0.0"
+    app.check_updates(manual=False, opener=make_net("v99.0.0"))
+    pump(until=lambda: not app._update_busy)
+    assert not shown, "uebersprungene Version meldet sich beim Start nicht erneut"
+    app.check_updates(manual=True, opener=make_net("v99.0.0"))
+    pump(until=lambda: shown and not app._update_busy)
+    app._settings.pop("skip_update", None)
+    app.update_dialog = real_dialog
+    calls_chk = []
+    real_chk = app.check_updates
+    app.check_updates = lambda manual=False, opener=None: calls_chk.append(manual)
+    app._settings.update(auto_update=True, last_update_check=time.time())
+    app.auto_update_check()
+    assert not calls_chk, "nicht oefter als alle 12 Stunden"
+    app._settings["last_update_check"] = 0
+    app.auto_update_check()
+    assert calls_chk == [False], "Start-Pruefung laeuft leise"
+    app._settings["auto_update"] = False
+    app.auto_update_check()
+    assert calls_chk == [False], "abschaltbar"
+    app.check_updates = real_chk
+    # Dialog baut sich auf; ausserhalb der EXE ist 'Installieren' gesperrt
+    dlg = app.update_dialog(shown[0])
+    app.root.update()
+    want_install = bool(app._can_install() and shown[0].get("zip_url") and shown[0].get("sha_url"))
+    assert str(dlg.winfo_exists()) == "1" and app.btn_install.enabled == want_install, "Dialog: Installieren nur in der beschreibbaren EXE (%s)" % want_install
+    if not updater.is_frozen():
+        assert not app.btn_install.enabled, "ausserhalb der EXE gesperrt"
+    dlg.destroy()
+    # Installation: Pruefsumme richtig -> install_fn + Beenden; falsch -> Fehler, kein Beenden
+    app._confirm_discard = lambda: True
+    done_calls, exits = [], []
+    app.install_fn = lambda work, src: done_calls.append((work, src, os.path.isfile(os.path.join(src, "RhythmLoop.exe"))))
+    app.exit_fn = lambda: exits.append(1)
+    assert app.start_update(shown[0], opener=make_net("v99.0.0"))
+    pump(until=lambda: exits)
+    assert done_calls and done_calls[0][2], "Update entpackt und Installation angestossen"
+    shutil.rmtree(done_calls[0][0], ignore_errors=True)
+    done_calls.clear()
+    exits.clear()
+    assert app.start_update(shown[0], opener=make_net("v99.0.0", sha="0" * 64))
+    pump(until=lambda: "fehlgeschlagen" in app.status.cget("text"))
+    pump(0.2)
+    assert not done_calls and not exits, "falsche Pruefsumme: nichts installieren, Programm bleibt offen"
+    app._confirm_discard = App._confirm_discard.__get__(app)
+    app.install_fn, app.exit_fn = updater.install, app._exit_for_update
     with open(ffmpeg_out, "w", encoding="utf-8") as fh:
         fh.write("SELFTEST OK\nBPM %.2f Takt %d/4 Schlag1 %.3f\nSegmente %d, Export %dx%d %.1fs\n" % (
             app.song["bpm"], app.song["bar"], app.song["offset"], len(app.segs), info["width"], info["height"], info["duration"]))
@@ -4209,6 +4452,7 @@ def run(selftest_out=None, shot=None, quit_after_start=False, root=None):
         return code
     try:
         root.after(400, app.restore_autosave)           # nach einem Absturz: letzte Sicherung anbieten
+        root.after(4000, app.auto_update_check)         # leise nach neuer Version schauen (hoechstens alle 12 h)
         root.mainloop()
     finally:
         app.audio.stop()

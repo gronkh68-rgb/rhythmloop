@@ -42,6 +42,12 @@ Windows meldet beim ersten Start evtl. „Unbekannter Herausgeber“ (SmartScree
 - **Dateien ins Fenster ziehen** (Windows): Videos/GIFs → Clips, Audio → Lied, `.rlp` → Projekt öffnen.
 - **Automatische Sicherung:** alle 30 s (nur bei ungespeicherten Änderungen) nach `%APPDATA%\RhythmLoop\autosave.rlp`. Nach einem Absturz fragt das Programm beim nächsten Start, ob es wiederherstellen soll; Speichern und normales Beenden löschen die Sicherung.
 
+## Updates (Windows-EXE)
+
+*Updates* im Kopf des Fensters fragt GitHub nach dem neuesten Release; beim Start passiert das leise (höchstens alle 12 Stunden, im Update-Dialog abschaltbar). Gibt es eine neuere Version, zeigt der Dialog die Versionshinweise. *Installieren + neu starten* lädt das ZIP, **prüft die SHA256-Prüfsumme** aus dem Release (ohne passende Prüfsumme wird nichts installiert), entpackt es sicher, beendet RhythmLoop und kopiert die neuen Dateien über den Programmordner; danach startet das Programm neu. Dateien, die du selbst in den Programmordner gelegt hast, bleiben liegen; Projekte und Einstellungen (`%APPDATA%\RhythmLoop`) liegen ohnehin außerhalb. Bei ungespeicherten Änderungen fragt das Programm vorher. Nur Verbindungen zu `github.com` / `*.githubusercontent.com` per HTTPS werden benutzt, es werden keine persönlichen Daten gesendet.
+
+Grenzen: Der Programmordner muss beschreibbar sein (z. B. nicht unter `C:\Programme`), sonst bietet der Dialog nur die Release-Seite an. Läuft ein Virenscanner dazwischen, versucht das Skript das Kopieren bis zu zehnmal. Das Protokoll steht in `%TEMP%\rhythmloop_update.log`. Wer Version 3.4 oder älter hat, muss einmal von Hand auf 3.5 umsteigen. Entwickler: die Version steht in `version.py`; der Workflow bricht ein Release ab, wenn der Tag nicht zu ihr passt.
+
 ## Was wird exportiert – und in welcher Auflösung?
 
 **Exportiert wird die ganze Zeitleiste als EIN Video**: alle Clip-Segmente nacheinander mit ihren Übergängen und Ein-/Ausblendungen, darüber die Texte, dazu das Lied ab Schlag 1 (in der eingestellten Lautstärke) und der Video-Ton der Segmente, bei denen du ihn eingeschaltet hast. Ohne Lied und ohne Video-Ton entsteht ein Video ohne Tonspur (ebenso bei GIF). Das Video endet mit dem letzten Segment (oder mit dem Liedende, wenn du „Bis Liedende“ wählst). Es wird nie eine vorhandene Datei überschrieben (`name_2.mp4`).

@@ -42,6 +42,14 @@ jobs:
       - name: Unit-Tests
         run: RHYTHMLOOP_FFMPEG="$RHYTHMLOOP_FFMPEG_SRC" python -m unittest discover -v -p "test_*.py"
 
+      - name: Version pruefen (Release-Tag muss zu version.py passen)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          V=$(python -c "from version import __version__ as v; print(v)")
+          if [ "v$V" != "$TAG" ]; then echo "Tag $TAG passt nicht zu version.py (v$V)"; exit 1; fi
+
       - name: EXE bauen
         run: pyinstaller --noconfirm --clean rhythmloop.spec
 
@@ -90,4 +98,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: gh release create "$TAG" RhythmLoop-win64.zip RhythmLoop-win64.zip.sha256 --target "$GITHUB_SHA" --title "RhythmLoop ${TAG#v}" --notes "Windows-EXE (64 Bit). ZIP entpacken, RhythmLoop.exe starten. SHA256 siehe .sha256-Datei."
+        run: gh release create "$TAG" RhythmLoop-win64.zip RhythmLoop-win64.zip.sha256 --target "$GITHUB_SHA" --title "RhythmLoop ${TAG#v}" --notes-file RELEASE_NOTES.md
