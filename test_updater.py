@@ -183,12 +183,35 @@ class TestScript(unittest.TestCase):
     def test_script_content(self):
         t = up.script_text(r"C:\Prog Files\Rhythm Loop", r"C:\Temp\neu\RhythmLoop", r"C:\Temp\w", 4242, True)
         self.assertIn("\r\n", t)
-        for needle in ('set "APP=C:\\Prog Files\\Rhythm Loop"', 'set "SRC=C:\\Temp\\neu\\RhythmLoop"', "PID eq 4242", "robocopy", 'start "" "%APP%\\RhythmLoop.exe"',
-                       "if errorlevel 8 goto fail", 'rmdir /s /q "%WORK%"'):
+        for needle in ('set "APP=C:\\Prog Files\\Rhythm Loop"', 'set "SRC=C:\\Temp\\neu\\RhythmLoop"', "robocopy", "/R:60", 'start "" "%APP%\\RhythmLoop.exe"',
+                       "if errorlevel 8 goto fail", 'rmdir /s /q "%WORK%"', "PID 4242"):
             self.assertIn(needle, t)
         self.assertNotIn("/MIR", t)                                        # nie Dateien im Programmordner loeschen
-        self.assertNotIn("start", up.script_text("a", "b", "c", 1, False).replace('"start', "").split(":done")[1].split("rmdir")[0])
+        for bad in ("tasklist", "find ", "timeout"):                        # kein Warten auf eine PID (hat endlos geschleift), kein timeout (stdin)
+            self.assertNotIn(bad, t)
+        self.assertNotIn("goto wait", t)
+        self.assertNotIn('start ""', up.script_text("a", "b", "c", 1, False))
         self.assertIn("%%", up.script_text("C:\\100%\\x", "b", "c", 1))       # Prozentzeichen in Pfaden maskiert
+
+    def test_launch_flags_never_detached(self):
+        """Regression: DETACHED_PROCESS + CREATE_NO_WINDOW liess jedes Hilfsprogramm ein eigenes Konsolenfenster oeffnen."""
+        f = up.launch_flags()
+        self.assertTrue(f & 0x08000000)                                    # CREATE_NO_WINDOW
+        self.assertFalse(f & 0x00000008, "DETACHED_PROCESS darf nicht gesetzt sein")
+        self.assertFalse(f & 0x00000010, "CREATE_NEW_CONSOLE darf nicht gesetzt sein")
+        calls = []
+        real = subprocess.Popen
+        subprocess.Popen = lambda *a, **k: calls.append((a, k))
+        try:
+            os.environ["_PYI_TEST"] = "1"
+            up.launch("x.cmd")
+        finally:
+            subprocess.Popen = real
+            os.environ.pop("_PYI_TEST", None)
+        (args, kw), = calls
+        self.assertEqual(args[0][:2], ["cmd.exe", "/c"])
+        self.assertEqual(kw["creationflags"], f)
+        self.assertNotIn("_PYI_TEST", kw["env"])                           # PyInstaller-Umgebung wird nicht vererbt
 
     def test_can_write(self):
         d = tempfile.mkdtemp()
@@ -207,13 +230,73 @@ class TestScript(unittest.TestCase):
             open(p, "w").write(c)
         cmd = os.path.join(base, "u.cmd")
         log = os.path.join(base, "u.log")
-        open(cmd, "w", newline="").write(up.script_text(app, src, work, 999999, restart=False, log=log))      # PID gibt es nicht -> sofort los
+        open(cmd, "w", newline="").write(up.script_text(app, src, work, 999999, restart=False, log=log))
         r = subprocess.run(["cmd.exe", "/c", cmd], capture_output=True, timeout=120)
         self.assertEqual(open(os.path.join(app, "RhythmLoop.exe")).read(), "neu", open(log).read() if os.path.exists(log) else r.stderr)
         self.assertEqual(open(os.path.join(app, "_internal", "b.dll")).read(), "neu")
         self.assertEqual(open(os.path.join(app, "nutzer.txt")).read(), "bleibt")
         self.assertFalse(os.path.exists(work), "Arbeitsordner muss aufgeraeumt sein")
         self.assertIn("OK", open(log).read())
+        shutil.rmtree(base, ignore_errors=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "nur unter Windows")
+    def test_launch_waits_for_locked_exe_without_console_windows(self):
+        """Der echte Weg: launch() (wie das Programm), die laufende EXE ist gesperrt (wie beim laufenden Programm). Das Skript muss warten,
+        bis die Sperre weg ist, dann ersetzen - und darf dabei keine sichtbaren Konsolenfenster oeffnen."""
+        import ctypes
+        import threading
+        import time
+        from ctypes import wintypes
+        k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        base = tempfile.mkdtemp()
+        app, work = os.path.join(base, "app"), os.path.join(base, "work")
+        src = os.path.join(work, "neu", "RhythmLoop")
+        os.makedirs(app), os.makedirs(src)
+        exe = os.path.join(app, "RhythmLoop.exe")
+        open(exe, "w").write("alt")
+        open(os.path.join(app, "nutzer.txt"), "w").write("bleibt")
+        open(os.path.join(src, "RhythmLoop.exe"), "w").write("neu")
+        h = k32.CreateFileW(exe, 0x80000000, 1, None, 3, 0, None)            # lesen, nur Mitlesen erlaubt -> Schreiben von aussen scheitert wie bei einer laufenden EXE
+        self.assertNotEqual(h, wintypes.HANDLE(-1).value)
+        enum_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def consoles():
+            n = [0]
+            buf = ctypes.create_unicode_buffer(64)
+
+            def cb(hwnd, lp):
+                if u32.IsWindowVisible(hwnd):
+                    u32.GetClassNameW(hwnd, buf, 64)
+                    if buf.value == "ConsoleWindowClass":
+                        n[0] += 1
+                return True
+            u32.EnumWindows(enum_t(cb), 0)
+            return n[0]
+        before = consoles()
+        script = os.path.join(base, "u.cmd")
+        log = os.path.join(base, "u.log")
+        open(script, "w", newline="").write(up.script_text(app, src, work, os.getpid(), restart=False, log=log))
+        released = []
+        threading.Timer(6.0, lambda: (k32.CloseHandle(h), released.append(time.time()))).start()
+        up.launch(script)
+        time.sleep(3.0)
+        self.assertEqual(open(exe).read(), "alt", "solange die EXE gesperrt ist, darf nichts ersetzt werden")
+        self.assertEqual(consoles(), before, "es duerfen keine sichtbaren Konsolenfenster aufgehen")
+        deadline = time.time() + 90
+        while time.time() < deadline and open(exe).read() != "neu":
+            time.sleep(0.5)
+        self.assertEqual(open(exe).read(), "neu", open(log).read() if os.path.exists(log) else "kein Protokoll")
+        self.assertTrue(released, "Sperre wurde erst danach aufgehoben")
+        self.assertEqual(open(os.path.join(app, "nutzer.txt")).read(), "bleibt")
+        end = time.time() + 20
+        while time.time() < end and (os.path.exists(work) or os.path.exists(script)):
+            time.sleep(0.5)
+        self.assertFalse(os.path.exists(work), "Arbeitsordner aufgeraeumt")
+        self.assertFalse(os.path.exists(script), "Skript loescht sich selbst")
+        import shutil
         shutil.rmtree(base, ignore_errors=True)
 
 

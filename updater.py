@@ -184,27 +184,39 @@ def _q(p):
     return p.replace("%", "%%")
 
 
-def script_text(app, src, work, pid, restart=True, exe=EXE_NAME, log=None):
-    """Windows-Skript: wartet auf das Ende von `pid`, kopiert `src` ueber `app`, startet neu, raeumt auf."""
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def script_text(app, src, work, pid=None, restart=True, exe=EXE_NAME, log=None):
+    """Windows-Skript: kurz warten, `src` ueber `app` kopieren, neu starten, aufraeumen.
+
+    Es wird NICHT auf eine PID gewartet (tasklist/find) - das hat in der Praxis endlos geschleift. Stattdessen kopiert robocopy
+    mit Wiederholungen (/R:60 /W:1): Dateien, die das noch laufende Programm sperrt, werden uebernommen, sobald es beendet ist.
+    `pid` steht nur im Protokoll."""
     log = log or os.path.join(tempfile.gettempdir(), "rhythmloop_update.log")
     lines = ["@echo off", "chcp 65001 >nul", 'set "APP=%s"' % _q(app), 'set "SRC=%s"' % _q(src), 'set "WORK=%s"' % _q(work), 'set "LOG=%s"' % _q(log),
-             'echo Update startet > "%LOG%"', "set /a N=0", ":wait",
-             'tasklist /FI "PID eq %d" 2>nul | find "%d" >nul' % (pid, pid),
-             "if errorlevel 1 goto copy", "set /a N+=1", "if %N% GEQ 90 goto fail", "ping -n 2 127.0.0.1 >nul", "goto wait", ":copy",
-             'robocopy "%SRC%" "%APP%" /E /R:10 /W:1 /NFL /NDL /NJH /NJS /NP >> "%LOG%" 2>&1',
-             "if errorlevel 8 goto fail", 'echo OK >> "%LOG%"', "goto done", ":fail", 'echo FEHLER >> "%LOG%"', ":done"]
+             'echo Update startet (Programm-PID %s) > "%%LOG%%"' % (pid if pid is not None else "?"),
+             "ping -n 3 127.0.0.1 >nul",
+             'robocopy "%SRC%" "%APP%" /E /R:60 /W:1 /NFL /NDL /NJH /NJS /NP >> "%LOG%" 2>&1',
+             "if errorlevel 8 goto fail", 'echo OK >> "%LOG%"', "goto done", ":fail", 'echo FEHLER: Dateien konnten nicht ersetzt werden >> "%LOG%"', ":done"]
     if restart:
-        lines.append('start "" "%%APP%%\\%s"' % exe)
+        lines.append('start "" "%%APP%%\%s"' % exe)
     lines += ['rmdir /s /q "%WORK%" >nul 2>&1', '(goto) 2>nul & del "%~f0"']
     return "\r\n".join(lines) + "\r\n"
 
 
+def launch_flags():
+    """Nur CREATE_NO_WINDOW (+ eigene Prozessgruppe). NICHT mit DETACHED_PROCESS mischen: dann hat cmd.exe keine Konsole und jedes
+    Hilfsprogramm darin (tasklist, find, ping, robocopy) oeffnet ein eigenes sichtbares Konsolenfenster."""
+    return CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+
+
 def launch(script_path):
-    """Skript losgeloest starten (ueberlebt das Ende des Programms). Umgebung ohne PyInstaller-Variablen, sonst haelt
-    sich die neue EXE fuer den alten Entpackordner."""
+    """Skript starten (laeuft nach dem Ende des Programms weiter). Umgebung ohne PyInstaller-Variablen, sonst haelt sich die neue EXE
+    fuer den alten Entpackordner."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
-    flags = 0x00000008 | 0x00000200 | 0x08000000            # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
-    subprocess.Popen(["cmd.exe", "/c", script_path], creationflags=flags, env=env, close_fds=True,
+    subprocess.Popen(["cmd.exe", "/c", script_path], creationflags=launch_flags(), env=env, close_fds=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

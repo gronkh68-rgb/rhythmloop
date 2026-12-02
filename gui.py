@@ -3221,6 +3221,8 @@ class App:
         self.audio.stop()
         self.clear_autosave()
         self.root.destroy()
+        if updater.is_frozen():
+            os._exit(0)                     # sicher beenden (kein haengender Hintergrund-Thread): das Update-Skript braucht freie Dateien
 
     # ---- Auto-Schnitt
     def run_autocut(self, clip_ids, start, end, grid="bar", step=1, order="seq", track=0, trans="none", trans_beats=1.0,

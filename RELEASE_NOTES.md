@@ -1,7 +1,8 @@
-Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei. Wer 3.5 hat: *Updates* im Kopf des Fensters.
+Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei.
 
-**Neu in 3.6**
-- **Effekte am Clip ausrichten:** neue Auslöser *Treffer des Clips* und *Anker-Frame (1× je Loop)*. Sie folgen den Rhythmus-Einstellungen des Clips (Beats pro Loop, Anker, Versatz, Ping-Pong, Rückwärts, Bass-Bezug).
-- Je Effekt **Versatz (Beats)** und **Länge ×**.
-- **Spur-Effekte:** Effekte auf eine ganze Spur oder das Gesamtbild (neuer Bereich „05 Spur-Effekte“), auch im Export und im Projekt.
-- **Bis zu 8 Videospuren** (vorher 4).
+**3.6.1 - Fehlerbehebung Update-Funktion**
+- In 3.6.0 öffnete das Update viele Konsolenfenster (`find "…"`) und lief in eine Endlosschleife. Ursache: das Update-Skript wurde mit sich widersprechenden Windows-Optionen gestartet (jedes Hilfsprogramm bekam ein eigenes sichtbares Fenster) und wartete per `tasklist`/`find` auf das Ende des Programms.
+- Jetzt läuft das Skript unsichtbar, wartet nicht mehr auf eine Prozess-Nummer, sondern kopiert mit Wiederholungen, sobald die Dateien frei sind, und das Programm beendet sich beim Update hart (keine hängenden Hintergrund-Threads).
+- **Wer 3.6.0 hat, muss einmal von Hand umsteigen** (ZIP laden, entpacken). Ab 3.6.1 funktioniert „Updates“ im Programm.
+
+**Neu in 3.6** (unverändert): Effekte am Clip ausrichten (Treffer des Clips, Anker-Frame, Versatz, Länge), Spur-Effekte und Gesamtbild-Effekte, bis zu 8 Videospuren.
