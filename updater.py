@@ -198,7 +198,7 @@ def script_text(app, src, work, pid=None, restart=True, exe=EXE_NAME, log=None):
     lines = ["@echo off", "chcp 65001 >nul", 'set "APP=%s"' % _q(app), 'set "SRC=%s"' % _q(src), 'set "WORK=%s"' % _q(work), 'set "LOG=%s"' % _q(log),
              'echo Update startet (Programm-PID %s) > "%%LOG%%"' % (pid if pid is not None else "?"),
              "ping -n 3 127.0.0.1 >nul",
-             'robocopy "%SRC%" "%APP%" /E /R:60 /W:1 /NFL /NDL /NJH /NJS /NP >> "%LOG%" 2>&1',
+             'robocopy "%SRC%" "%APP%" /E /R:60 /W:1 /NDL /NJH /NJS /NP >> "%LOG%" 2>&1',
              "if errorlevel 8 goto fail", 'echo OK >> "%LOG%"', "goto done", ":fail", 'echo FEHLER: Dateien konnten nicht ersetzt werden >> "%LOG%"', ":done"]
     if restart:
         lines.append('start "" "%%APP%%\%s"' % exe)

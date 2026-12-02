@@ -258,7 +258,7 @@ class TestScript(unittest.TestCase):
         exe = os.path.join(app, "RhythmLoop.exe")
         open(exe, "w").write("alt")
         open(os.path.join(app, "nutzer.txt"), "w").write("bleibt")
-        open(os.path.join(src, "RhythmLoop.exe"), "w").write("neu")
+        open(os.path.join(src, "RhythmLoop.exe"), "w").write("neu-und-laenger")             # andere Groesse: robocopy darf es nicht als "gleich" ueberspringen
         h = k32.CreateFileW(exe, 0x80000000, 1, None, 3, 0, None)            # lesen, nur Mitlesen erlaubt -> Schreiben von aussen scheitert wie bei einer laufenden EXE
         self.assertNotEqual(h, wintypes.HANDLE(-1).value)
         enum_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -284,11 +284,12 @@ class TestScript(unittest.TestCase):
         up.launch(script)
         time.sleep(3.0)
         self.assertEqual(open(exe).read(), "alt", "solange die EXE gesperrt ist, darf nichts ersetzt werden")
+        print("\nLOG nach 3 s:\n" + (open(log).read() if os.path.exists(log) else "(noch kein Protokoll)"))
         self.assertEqual(consoles(), before, "es duerfen keine sichtbaren Konsolenfenster aufgehen")
         deadline = time.time() + 90
-        while time.time() < deadline and open(exe).read() != "neu":
+        while time.time() < deadline and open(exe).read() != "neu-und-laenger":
             time.sleep(0.5)
-        self.assertEqual(open(exe).read(), "neu", open(log).read() if os.path.exists(log) else "kein Protokoll")
+        self.assertEqual(open(exe).read(), "neu-und-laenger", open(log).read() if os.path.exists(log) else "kein Protokoll")
         self.assertTrue(released, "Sperre wurde erst danach aufgehoben")
         self.assertEqual(open(os.path.join(app, "nutzer.txt")).read(), "bleibt")
         end = time.time() + 20
