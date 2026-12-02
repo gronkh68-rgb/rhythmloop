@@ -486,6 +486,7 @@ class ClipPlan:
 
     def __init__(self, L, hits, bpl, anchor=None, snap=True, pingpong=False, reverse=False, shift=0.0):
         self.L, self.bpl, self.reverse, self.shift = L, max(1, int(bpl)), bool(reverse), float(shift)
+        self.hits = list(hits)
         a, xs, ys = build_warp(L, hits, self.bpl, anchor, snap)
         self.anchor = a
         self.order = [(a + i) % L for i in range(L)]  # Frame-Indizes, Anker zuerst
@@ -506,6 +507,15 @@ class ClipPlan:
     def hit_beats(self):
         """Beats innerhalb des Loops, auf denen ein Treffer liegt (fuer die Timeline)."""
         return list(range(self.bpl)) if self.snapped else [0]
+
+    def hit_phases(self):
+        """Phasen (0..1 im Loop) der Treffer-Frames, so wie der Clip sie abspielt (mit Treffer-Ziehen, Ping-Pong, Rueckwaerts).
+        Daraus werden die Zeitpunkte der Effekt-Ausloeser 'Treffer des Clips' berechnet."""
+        frames = {h["frame"] for h in self.hits} or {0}
+        ph = {round(float(np.interp(i, self.ys, self.xs)), 6) % 1.0 for i, f in enumerate(self.order) if f in frames}
+        if self.reverse:
+            ph = {round((1.0 - p) % 1.0, 6) for p in ph}
+        return sorted(ph)
 
 
 ASPECTS = {"orig": None, "16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1), "4:5": (4, 5)}

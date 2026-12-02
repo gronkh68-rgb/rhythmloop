@@ -32,7 +32,7 @@ TEXT_OUT = {"none": "keine", "fade": "Ausblenden"}
 TEXT_POS = {"top": "Oben", "middle": "Mitte", "bottom": "Unten"}
 TEXT_FONT = {"bold": "Fett", "regular": "Normal", "mono": "Monospace", "impact": "Impact"}
 BLENDS = {"normal": "Normal", "add": "Addieren (Glühen)", "screen": "Aufhellen", "multiply": "Abdunkeln"}
-TRACKS = 4
+TRACKS = 8
 FITS = {"cover": "Füllen (zuschneiden)", "contain": "Einpassen (Balken)"}
 CANVAS_ASPECTS = {"16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1), "4:5": (4, 5)}
 RESOLUTIONS = {"480p": 480, "720p": 720, "1080p": 1080, "1440p": 1440}   # kurze Bildseite, wie bei YouTube ("1080p" = 1920x1080)
@@ -307,6 +307,47 @@ def clip_position(t, t0, spb, restart, clock=None):
     return (t - (t0 if restart else 0.0)) / spb
 
 
+# ----------------------------------------------------------------------------------------------- Clip-Ereignisse
+def clip_event_beats(seg, plan, clock, spb, kind, lo, hi):
+    """Zeitpunkte (Beats, global) der Clip-Ereignisse im Fenster [lo, hi]: kind 'hit' = Treffer-Frames des Clips, 'anchor' = Anker-Frame
+    (Loop-Anfang). Genau so, wie der Clip abgespielt wird (Beats pro Loop, Versatz, Treffer-Ziehen, Ping-Pong, Rueckwaerts, Loop-Start am
+    Segmentanfang, Bass-Bezug). Ereignisse vor dem Segmentanfang zaehlen nicht."""
+    phases = plan.hit_phases() if kind == "hit" else [0.0]
+    bpl, shift, t0 = plan.bpl, plan.shift, seg.start * spb
+    if clock is not None:
+        ub = clock.u(t0) if seg.restart else 0.0
+        ulo, uhi = clock.u(lo * spb), clock.u(hi * spb)
+        to_beats = lambda u: clock.t(u) / spb       # noqa: E731
+    else:
+        ub = (t0 / spb) if seg.restart else 0.0
+        ulo, uhi = lo, hi
+        to_beats = lambda u: u                      # noqa: E731
+    k0 = int(math.floor((ulo - ub - shift) / bpl)) - 1
+    k1 = int(math.ceil((uhi - ub - shift) / bpl)) + 1
+    out = []
+    for k in range(k0, min(k1, k0 + 400) + 1):
+        for p in phases:
+            b = to_beats(ub + shift + (k + p) * bpl)
+            if seg.start - 1e-9 <= b < seg.end - 1e-9 and lo - 1e-9 <= b <= hi + 1e-9:
+                out.append(b)
+    return sorted(out)
+
+
+def blend_layer(frame, layer, alpha, mode="normal"):
+    """Ebene `layer` (uint8) mit Deckkraft-Bild `alpha` (float 0..1, h x w) in einem Mischmodus auf `frame` legen."""
+    a = np.clip(alpha, 0.0, 1.0)[..., None]
+    f, q = frame.astype(np.float32), layer.astype(np.float32)
+    if mode == "add":
+        m = np.minimum(255.0, f + q)
+    elif mode == "screen":
+        m = 255.0 - (255.0 - f) * (255.0 - q) / 255.0
+    elif mode == "multiply":
+        m = f * q / 255.0
+    else:
+        m = q
+    return np.clip(f * (1.0 - a) + m * a + 0.5, 0, 255).astype(np.uint8)
+
+
 # ----------------------------------------------------------------------------------------------- Composer
 def blit(frame, sub, x, y, alpha=1.0, mode="normal"):
     """Bild `sub` an (x, y) mit Deckkraft `alpha` und Mischmodus auf `frame` legen (an den Raendern abgeschnitten)."""
@@ -342,13 +383,14 @@ class Composer:
     der Effekte), bar_beats = Beats pro Takt (Ausloeser "Jeder Takt").
     """
 
-    def __init__(self, segs, bpm, size, provider, fade=0.0, onsets=None, bar_beats=4.0):
+    def __init__(self, segs, bpm, size, provider, fade=0.0, onsets=None, bar_beats=4.0, track_fx=None):
         self.spb = 60.0 / bpm
         self.W, self.H = size
         self.provider = provider
         self.fade = float(fade)                 # Ein-/Ausblenden des ganzen Videos in Sekunden
         self.onsets = sorted(onsets or [])
         self.bar_beats = max(1e-6, float(bar_beats))
+        self.track_fx = {k: fxm.clean_fx(v) for k, v in (track_fx or {}).items() if v}      # {Spur (0..): Effekte, "master": Effekte}
         self.vsegs = sorted((s for s in segs if s.kind == "clip" and s.length > 0 and s.clip >= 0), key=lambda s: (s.track, s.start))
         self.tsegs = [s for s in segs if s.kind == "text" and s.text.strip() and s.length > 0]
         self._text_cache = {}
@@ -382,10 +424,29 @@ class Composer:
             f = min(f, (seg.end - b) / seg.fade_out)
         return max(0.0, f)
 
+    def _events(self, seg, fxs, b):
+        """Zeitpunkte der Clip-Ereignisse (Treffer/Anker) fuer Effekte, die sie als Ausloeser nutzen; sonst None."""
+        need = {e["trigger"] for e in fxs} & set(fxm.CLIP_TRIGGERS)
+        src = getattr(self.provider, "source", None)
+        if not need or seg is None or src is None:
+            return None
+        pc = src(seg)
+        if pc is None:
+            return None
+        return {k: clip_event_beats(seg, pc[0], pc[1], self.spb, k, b - 8.0, b + 8.0) for k in need}
+
+    def _active(self, tr, b):
+        """Das in Spur `tr` bei Beat b laufende Clip-Segment (bei Ueberlappung das spaeter beginnende) oder None."""
+        cur = None
+        for s in self.tracks.get(tr, []):
+            if s.start <= b < s.end:
+                cur = s
+        return cur
+
     def _seg_frame(self, seg, t, b, fade=True):
         img = self.provider.frame(seg, t, seg.start * self.spb)
         if seg.fx:
-            img = fxm.apply_fx(img, seg.fx, b, t, self.bar_beats, self.onsets)
+            img = fxm.apply_fx(img, seg.fx, b, t, self.bar_beats, self.onsets, self._events(seg, seg.fx, b))
         f = self._fade_factor(seg, b) if fade else 1.0
         return img if f >= 1.0 else _mix(self.black(), img, f)
 
@@ -394,29 +455,69 @@ class Composer:
         for w0, w1, a, bb in self._ttrans.get(0, []):
             if w0 <= b < w1:
                 return blend(bb.trans, self._seg_frame(a, t, b), self._seg_frame(bb, t, b), (b - w0) / (w1 - w0))
-        cur = None
-        for s in self.tracks.get(0, []):        # bei Ueberlappung gewinnt das spaeter beginnende Segment
-            if s.start <= b < s.end:
-                cur = s
+        cur = self._active(0, b)                # bei Ueberlappung gewinnt das spaeter beginnende Segment
         return self.black() if cur is None else self._seg_frame(cur, t, b)
 
-    def _overlay(self, frame, tr, t, b):
-        layers = []
+    def _track_events_seg(self, tr, b):
+        if tr == "master":                      # Gesamtbild: der oberste gerade laufende Clip
+            for k in sorted(self.tracks, reverse=True):
+                cur = self._active(k, b)
+                if cur is not None:
+                    return cur
+            return None
+        return self._active(tr, b)
+
+    def _apply_track_fx(self, frame, key, t, b):
+        fxs = self.track_fx.get(key)
+        if not fxs:
+            return frame
+        return fxm.apply_fx(frame, fxs, b, t, self.bar_beats, self.onsets, self._events(self._track_events_seg(key, b), fxs, b))
+
+    def _overlay_layers(self, tr, b):
+        """[(Segment, Gewicht)] der Ebene `tr` bei Beat b (bei Ueberblendung zwei, so dass die Summe (1-p)*A + p*B ergibt)."""
         for w0, w1, a, bb in self._ttrans.get(tr, []):
-            if w0 <= b < w1:                    # Ueberblenden so, dass die Summe genau (1-p)*A + p*B ergibt
+            if w0 <= b < w1:
                 p = (b - w0) / (w1 - w0)
                 ob = bb.opacity * self._fade_factor(bb, b)
                 oa = a.opacity * self._fade_factor(a, b)
                 wb = ob * p
-                layers = [(a, oa * (1.0 - p) / max(1e-9, 1.0 - wb)), (bb, wb)]
-                break
+                return [(a, oa * (1.0 - p) / max(1e-9, 1.0 - wb)), (bb, wb)]
+        cur = self._active(tr, b)
+        return [(cur, cur.opacity * self._fade_factor(cur, b))] if cur is not None else []
+
+    def _place(self, s, img):
+        """Bild an die Stelle der Ebene setzen: (Teilbild, x, y); Vollbild bei scale 1."""
+        if s.scale < 0.999:
+            sw, sh = max(2, int(self.W * s.scale)), max(2, int(self.H * s.scale))
+            return resize_nn(img, sw, sh), int(round(s.px * self.W - sw / 2)), int(round(s.py * self.H - sh / 2))
+        return img, 0, 0
+
+    def _overlay_fx(self, frame, tr, t, b):
+        """Ebene mit Spur-Effekten: erst die ganze Spur zu einem Bild mit Deckkraft zusammensetzen, dann die Effekte darauf, dann auflegen."""
+        layers = [(s, min(1.0, w)) for s, w in self._overlay_layers(tr, b) if w > 0]
         if not layers:
-            cur = None
-            for s in self.tracks.get(tr, []):
-                if s.start <= b < s.end:
-                    cur = s
-            if cur is not None:
-                layers = [(cur, cur.opacity * self._fade_factor(cur, b))]
+            return frame
+        P = np.zeros((self.H, self.W, 3), np.float32)
+        A = np.zeros((self.H, self.W), np.float32)
+        for s, w in layers:
+            sub, x, y = self._place(s, self._seg_frame(s, t, b, fade=False))
+            sh, sw = sub.shape[:2]
+            x0, y0, x1, y1 = max(0, x), max(0, y), min(self.W, x + sw), min(self.H, y + sh)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            q = sub[y0 - y:y1 - y, x0 - x:x1 - x].astype(np.float32)
+            P[y0:y1, x0:x1] = q * w + P[y0:y1, x0:x1] * (1.0 - w)
+            A[y0:y1, x0:x1] = w + A[y0:y1, x0:x1] * (1.0 - w)
+        C = np.where(A[..., None] > 1e-6, P / np.maximum(A[..., None], 1e-6), 0.0)
+        C = np.clip(C + 0.5, 0, 255).astype(np.uint8)
+        fxs = self.track_fx[tr]
+        C, A = fxm.apply_fx_layer(C, A, fxs, b, t, self.bar_beats, self.onsets, self._events(layers[-1][0], fxs, b))
+        return blend_layer(frame, C, A, layers[-1][0].blend)
+
+    def _overlay(self, frame, tr, t, b):
+        if self.track_fx.get(tr):
+            return self._overlay_fx(frame, tr, t, b)
+        layers = self._overlay_layers(tr, b)
         for s, w in layers:
             if w <= 0:
                 continue
@@ -479,12 +580,13 @@ class Composer:
     def render(self, t):
         """Bild bei Zeit t (Sekunden), (H, W, 3) uint8."""
         b = t / self.spb
-        frame = self._video(t, b)
-        for tr in sorted(k for k in self.tracks if k > 0):
+        frame = self._apply_track_fx(self._video(t, b), 0, t, b)
+        for tr in sorted(k for k in set(self.tracks) | {k for k in self.track_fx if isinstance(k, int)} if k > 0):
             frame = self._overlay(frame, tr, t, b)
         for s in self.tsegs:
             if s.start <= b < s.end:
                 frame = self._text(frame, s, t, b)
+        frame = self._apply_track_fx(frame, "master", t, b)
         if self.fade > 0:
             total = self.duration()
             f = min(1.0, t / self.fade, max(0.0, (total - t) / self.fade))
@@ -629,6 +731,11 @@ class ExportProvider:
         u = clip_position(t, t0, self.spb, seg.restart, self.clocks.get(seg.clip))
         return fr[min(c.plan.frame_at(u), len(fr) - 1)]
 
+    def source(self, seg):
+        """(ClipPlan, BassClock oder None) des Clips - fuer Effekte, die an Treffer/Anker-Frame haengen."""
+        c = self.clips[seg.clip] if 0 <= seg.clip < len(self.clips) else None
+        return (c.plan, self.clocks.get(seg.clip)) if c is not None and getattr(c, "plan", None) is not None else None
+
     def close(self):
         """Alle Dateien schliessen - Voraussetzung dafuer, dass der Ordner unter Windows geloescht werden kann."""
         for fr in self._mm.values():
@@ -637,7 +744,7 @@ class ExportProvider:
 
 
 def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.0, clocks=None, fade=0.0,
-                   until_song=False, progress=None, song_volume=1.0, onsets=None, bar_beats=4.0):
+                   until_song=False, progress=None, song_volume=1.0, onsets=None, bar_beats=4.0, track_fx=None):
     """Gesamtes Projekt als EIN Video (MP4 oder GIF) schreiben.
 
     clips: Objekte mit .path, .ana, .plan (ClipPlan); clocks: {clip_index: BassClock} fuer Bass-Bezug.
@@ -649,7 +756,7 @@ def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.
     with tempfile.TemporaryDirectory(prefix="rl_export_", ignore_cleanup_errors=True) as tmp:
         provider = ExportProvider(clips, size, spb, clocks, tmp)
         try:
-            comp = Composer(segs, bpm, size, provider, fade, onsets, bar_beats)
+            comp = Composer(segs, bpm, size, provider, fade, onsets, bar_beats, track_fx)
             dur = comp.duration()
             if until_song and audio:
                 dur = max(dur, rl.audio_duration(audio) - audio_offset)

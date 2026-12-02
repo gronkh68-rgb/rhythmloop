@@ -10,7 +10,7 @@ Windows meldet beim ersten Start evtl. „Unbekannter Herausgeber“ (SmartScree
 
 ## So arbeitest du
 
-**Die Zeitleiste** hat: *Lied* (Waveform, Takte, Bass-Hits), bis zu **4 Video-Spuren** (Clip-Segmente; V1 = Hintergrund, höhere liegen darüber) und *Text* (Text-Segmente). Zeit wird in **Beats** gemessen, deshalb bleiben Schnitte auf dem Raster, auch wenn du die BPM änderst.
+**Die Zeitleiste** hat: *Lied* (Waveform, Takte, Bass-Hits), bis zu **8 Video-Spuren** (Clip-Segmente; V1 = Hintergrund, höhere liegen darüber) und *Text* (Text-Segmente). Zeit wird in **Beats** gemessen, deshalb bleiben Schnitte auf dem Raster, auch wenn du die BPM änderst.
 
 1. **Clips hinzufügen** – jeder Clip liegt danach als Segment **fest** hinten auf der Video-Spur, in der Reihenfolge, in der du ihn hinzufügst (Standardlänge 8 Beats). Die **Clip-Liste links ist die Bibliothek** aller geladenen Quellen; **×N** zeigt, wie oft ein Clip in der Zeitleiste liegt. Mit **Nochmal einsetzen** legst du denselben Clip ein weiteres Mal in die Zeitleiste (dieselbe Datei erneut hinzufügen tut das auch, es gibt keinen doppelten Listeneintrag). **Entf** löscht nur das angeklickte **Segment**; **Clip entfernen** (Liste) löscht den Clip samt allen seinen Segmenten – und fragt nach, wenn er in der Zeitleiste liegt (alles / nur das gewählte Segment / abbrechen). **Lied laden** analysiert BPM, Takt, Schlag 1 und Bass-Hits.
 2. **Segmente bearbeiten** – direkt in der Zeitleiste:
@@ -33,7 +33,7 @@ Windows meldet beim ersten Start evtl. „Unbekannter Herausgeber“ (SmartScree
 ## Neu in 3.4: Effekte, Spuren, Auswahl, Schleife
 
 - **Beat-Effekte pro Clip-Segment** (Segment-Bereich → *Beat-Effekte*, bis zu 6 je Segment): Zoom-Puls, Blitz, Wackeln, RGB-Split, Glitch, Welle, Scanlines, Neon-Glow, Neon-Kanten, **Cyber-Farben** (Schatten Navy → Lichter Cyan/Magenta/Gelb/Rot/Grün), Farbwechsel, Pixel, Strobe, Vignette, Hologramm, Invertieren, Spiegeln. Jeder Effekt hat **Stärke**, **Farbe** und einen **Auslöser**: *Dauerhaft*, *Jeder Beat*, *Jeder Takt* oder *Bass-Hit* (nach der Lied-Analyse). Wirkung = Stärke × Puls; der Puls ist am Beat/Hit am größten und klingt dann ab. Fertige **Pakete**: *Cyberpunk, Beat-Puls, Glitch-Drop, Neon-Nacht, VHS / CRT, Gelb-Alarm, Hologramm, Strobe*. Vorschau und Export rechnen dieselben Effekte.
-- **Mehrere Videospuren / Bild-in-Bild:** *+ Spur* / *− Spur* (bis 4). Neue Clips landen in der **aktiven Spur** (Klick in die Spur oder auf ein Segment); Segmente lassen sich mit der Maus **zwischen Spuren ziehen**. Spuren ab V2 haben **Deckkraft, Mischmodus** (Normal, Addieren, Aufhellen, Abdunkeln), **Größe** und Position – das verkleinerte Bild lässt sich im Programmfenster **mit der Maus verschieben**. Übergänge in Spuren ab V2 sind immer Überblenden.
+- **Mehrere Videospuren / Bild-in-Bild:** *+ Spur* / *− Spur* (bis 8). Neue Clips landen in der **aktiven Spur** (Klick in die Spur oder auf ein Segment); Segmente lassen sich mit der Maus **zwischen Spuren ziehen**. Spuren ab V2 haben **Deckkraft, Mischmodus** (Normal, Addieren, Aufhellen, Abdunkeln), **Größe** und Position – das verkleinerte Bild lässt sich im Programmfenster **mit der Maus verschieben**. Übergänge in Spuren ab V2 sind immer Überblenden.
 - **Mehrfachauswahl:** `Strg+Klick`, `Strg+Rahmen ziehen` oder `Strg+A`; die Gruppe lässt sich gemeinsam **verschieben, duplizieren** (`Strg+D`), **löschen**; im Segment-Bereich setzt du Effekt-Paket oder Übergang für alle auf einmal.
 - **Auto-Schnitt** (*Auto-Schnitt …*): verteilt die gewählten Clips automatisch auf **Takte, Beats oder Bass-Hits** (jeden n-ten), der Reihe nach oder **zufällig ohne direkte Wiederholung**, optional mit Übergang und Effekt-Paket, in einem Beat-Bereich und einer Spur. Zu kurze Schnitte (< ½ Beat) werden zusammengelegt. Ein Rückgängig-Schritt.
 - **Bass-Magnet** (Kästchen unter der Zeitleiste, standardmäßig aus): Segmentkanten rasten zusätzlich an Bass-Hits ein. Bewusst optional, weil Hits nie exakt auf dem Raster liegen.
@@ -41,6 +41,13 @@ Windows meldet beim ersten Start evtl. „Unbekannter Herausgeber“ (SmartScree
 - **Text mit der Maus** im Programmfenster verschieben (Magnet auf die Bildmitte); *Position zurücksetzen* stellt oben/Mitte/unten wieder her.
 - **Dateien ins Fenster ziehen** (Windows): Videos/GIFs → Clips, Audio → Lied, `.rlp` → Projekt öffnen.
 - **Automatische Sicherung:** alle 30 s (nur bei ungespeicherten Änderungen) nach `%APPDATA%\RhythmLoop\autosave.rlp`. Nach einem Absturz fragt das Programm beim nächsten Start, ob es wiederherstellen soll; Speichern und normales Beenden löschen die Sicherung.
+
+## Neu in 3.6: Effekte am Clip ausrichten, Spur-Effekte, 8 Spuren
+
+- **Auslöser am Clip:** Zusätzlich zu *Dauerhaft / Jeder Beat / Jeder Takt / Bass-Hit* gibt es **Treffer des Clips** (jeder erkannte Treffer-Frame, genau dort, wo der Clip ihn abspielt) und **Anker-Frame (1× je Loop)**. Beide folgen den Rhythmus-Einstellungen des Clips: Beats pro Loop, Anker-Frame, Versatz, „Treffer einzeln auf Beats ziehen“, Ping-Pong, Rückwärts, Loop-Start am Segmentanfang und der Bass-Bezug (dann liegen Treffer/Anker auf den Bass-Hits). Ändert man den Anker oder die Beats pro Loop, wandern die Effekte mit.
+- **Versatz (Beats)** verschiebt den Puls eines Effekts (z. B. +0,25 = erst kurz nach dem Treffer), **Länge ×** streckt oder staucht ihn (0,25 … 4). Beides gilt für alle Auslöser.
+- **Spur-Effekte** (Bereich *05 Spur-Effekte*): Effekte für eine **ganze Spur** oder das **Gesamtbild**. Spur 1 wirkt auf alles, was auf V1 läuft. Spuren ab V2 werden erst zu einer Ebene mit Deckkraft zusammengesetzt (mit Größe, Position und Überblendungen) und dann bearbeitet. Bewegende Effekte (Zoom, Wackeln, Welle, Glitch, Spiegeln, Pixel) bewegen dabei die Fläche mit. *Gesamtbild* liegt über allem, auch über dem Text. Treffer/Anker gelten bei Spur-Effekten für den gerade laufenden Clip der Spur (beim Gesamtbild: der oberste laufende Clip). Die Zeitleiste zeigt `FX n` an der Spur bzw. `GESAMTBILD FXn`. Rückgängig, Projekt und Export schließen sie ein.
+- **Bis zu 8 Videospuren** (vorher 4).
 
 ## Updates (Windows-EXE)
 

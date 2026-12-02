@@ -1,7 +1,7 @@
-Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei.
+Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei. Wer 3.5 hat: *Updates* im Kopf des Fensters.
 
-**Neu in 3.5**
-- **Update-Funktion:** Menü-Knopf „Updates“ im Kopf (und leise beim Start, höchstens alle 12 Stunden, abschaltbar). Zeigt die Versionshinweise, lädt das neue ZIP, prüft die SHA256-Prüfsumme und startet nach der Installation neu. Projekte und Einstellungen bleiben unberührt.
-- Die Version steht im Fenstertitel und im Kopf.
-
-Wer noch Version 3.4 oder älter hat, muss **einmal** von Hand umsteigen (ZIP laden, entpacken). Ab 3.5 geht es im Programm.
+**Neu in 3.6**
+- **Effekte am Clip ausrichten:** neue Auslöser *Treffer des Clips* und *Anker-Frame (1× je Loop)*. Sie folgen den Rhythmus-Einstellungen des Clips (Beats pro Loop, Anker, Versatz, Ping-Pong, Rückwärts, Bass-Bezug).
+- Je Effekt **Versatz (Beats)** und **Länge ×**.
+- **Spur-Effekte:** Effekte auf eine ganze Spur oder das Gesamtbild (neuer Bereich „05 Spur-Effekte“), auch im Export und im Projekt.
+- **Bis zu 8 Videospuren** (vorher 4).

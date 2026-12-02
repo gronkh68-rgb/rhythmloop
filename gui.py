@@ -54,7 +54,8 @@ TRIG_BY_LABEL = {v: k for k, v in fxm.TRIGGERS.items()}
 COLOR_LABELS = {"cyan": "Cyan", "gelb": "Gelb", "magenta": "Magenta", "rot": "Rot", "gruen": "Grün", "weiss": "Weiß"}
 COLOR_BY_LABEL = {v: k for k, v in COLOR_LABELS.items()}
 BLEND_BY_LABEL = {v: k for k, v in cp.BLENDS.items()}
-TRACK_LABELS = ["Spur 1 (Hintergrund)", "Spur 2", "Spur 3", "Spur 4 (ganz oben)"]
+TRACK_LABELS = ["Spur 1 (Hintergrund)"] + ["Spur %d" % i for i in range(2, cp.TRACKS)] + ["Spur %d (ganz oben)" % cp.TRACKS]
+MASTER_LABEL = "Gesamtbild (alles)"
 TRACK_BY_LABEL = {v: i for i, v in enumerate(TRACK_LABELS)}
 SEG_DEFAULT_BEATS = 8.0
 
@@ -300,6 +301,14 @@ class PreviewProvider:
             self.size = size
             self.cache.clear()
 
+    def source(self, seg):
+        """(ClipPlan, BassClock oder None) des Clips - fuer Effekt-Ausloeser 'Treffer des Clips' / 'Anker-Frame'."""
+        a = self.app
+        if not 0 <= seg.clip < len(a.clips) or not a.clips[seg.clip].ready:
+            return None
+        c = a.clips[seg.clip]
+        return c.plan, (a.bass_clock() if a._eff_ref(c) == "bass" else None)
+
     def frame(self, seg, t, t0):
         a, (W, H) = self.app, self.size
         if not 0 <= seg.clip < len(a.clips) or not a.clips[seg.clip].ready:
@@ -314,6 +323,144 @@ class PreviewProvider:
                 self.cache.clear()
             img = self.cache[key] = cp.fit_frame(c.frames[idx], W, H, seg.fit)
         return img
+
+
+# ------------------------------------------------------------------------------ Effekt-Editor
+class FxEditor:
+    """Liste + Bearbeitung von Beat-Effekten fuer eine beliebige Effekt-Liste (eines Segments oder einer ganzen Spur).
+
+    get_list(create) -> die (veraenderbare) Liste oder None, wenn nichts gewaehlt ist; changed() nach jeder Aenderung.
+    """
+
+    def __init__(self, app, parent, get_list, changed):
+        self.app, self.get_list, self.changed, self.lock, self.sel = app, get_list, changed, False, 0
+        nv = lambda v=0.0: tk.DoubleVar(value=v)                                # noqa: E731
+        sv = lambda v="": tk.StringVar(value=v)                                 # noqa: E731
+        self.v_type, self.v_trig, self.v_color = sv(fxm.EFFECTS["zoom"]), sv(fxm.TRIGGERS["beat"]), sv(COLOR_LABELS["cyan"])
+        self.v_amount, self.v_offset, self.v_decay, self.v_pack = nv(60.0), nv(0.0), nv(1.0), sv(next(iter(fxm.PACKS)))
+        self.lst = tk.Listbox(parent, bg=C["field"], fg=C["text"], selectbackground=C["cyan"], selectforeground=C["on_accent"], font=app.f_small,
+                              relief="flat", highlightthickness=1, highlightbackground=C["line2"], activestyle="none", height=4, exportselection=False)
+        self.lst.pack(fill="x")
+        self.lst.bind("<<ListboxSelect>>", lambda e: self.on_select())
+        g = tk.Frame(parent, bg=C["raised"])
+        g.pack(fill="x", pady=(4, 0))
+        rows = (("Effekt", app._combo(g, self.v_type, list(FX_BY_LABEL), width=18, on_select=self.edit)),
+                ("Stärke %", app._spin(g, self.v_amount, 0, 100, 5, width=6, cmd=self.edit, fmt="%.0f")),
+                ("Auslöser", app._combo(g, self.v_trig, list(TRIG_BY_LABEL), width=22, on_select=self.edit)),
+                ("Versatz (Beats)", app._spin(g, self.v_offset, -4, 4, 0.125, width=6, cmd=self.edit, fmt="%.3f")),
+                ("Länge ×", app._spin(g, self.v_decay, 0.25, 4, 0.25, width=6, cmd=self.edit, fmt="%.2f")),
+                ("Farbe", app._combo(g, self.v_color, list(COLOR_BY_LABEL), width=18, on_select=self.edit)))
+        for r, (lab, w) in enumerate(rows):
+            app._label(g, lab).grid(row=r, column=0, sticky="w", pady=2)
+            w.grid(row=r, column=1, padx=6, sticky="w")
+        b = tk.Frame(parent, bg=C["raised"])
+        b.pack(fill="x", pady=(4, 0))
+        app._btn(b, "+ Neu", self.add, w=70, bg=C["raised"]).pack(side="left", padx=(0, 4))
+        app._btn(b, "Entfernen", self.remove, w=96, bg=C["raised"]).pack(side="left", padx=(0, 4))
+        app._btn(b, "Alle weg", self.clear, w=84, bg=C["raised"]).pack(side="left")
+        p = tk.Frame(parent, bg=C["raised"])
+        p.pack(fill="x", pady=(6, 0))
+        app._combo(p, self.v_pack, list(fxm.PACKS), width=14).pack(side="left")
+        app._btn(p, "Paket setzen", lambda: self.apply_pack(self.v_pack.get()), w=110, bg=C["raised"]).pack(side="left", padx=(6, 0))
+        app._label(parent, "Auslöser: Lied (Beat, Takt, Bass-Hit) oder Clip (Treffer des Clips, Anker-Frame = Loop-Anfang; folgt Beats pro Loop, "
+                           "Anker, Versatz, Ping-Pong). Versatz verschiebt den Puls, Länge streckt ihn. Stärke × Puls = Wirkung.", wraplength=270).pack(fill="x", pady=(2, 0))
+
+    @staticmethod
+    def text(e):
+        off = "" if not e.get("offset") else " · %+g Beat" % e["offset"]
+        return "%s · %s · %d %%%s" % (fxm.EFFECTS[e["type"]], fxm.TRIGGERS[e["trigger"]], round(e["amount"] * 100), off)
+
+    def items(self):
+        lst = self.get_list(False)
+        return lst if lst is not None else []
+
+    def refresh(self, select=None):
+        lst = self.items()
+        self.lst.delete(0, "end")
+        for e in lst:
+            self.lst.insert("end", self.text(e))
+        if lst:
+            self.sel = min(len(lst) - 1, max(0, select if select is not None else self.sel))
+            self.lst.selection_set(self.sel)
+            self.on_select()
+
+    def index(self):
+        s = self.lst.curselection()
+        return s[0] if s else None
+
+    def on_select(self):
+        lst, k = self.items(), self.index()
+        if k is None or k >= len(lst):
+            return
+        self.sel = k
+        e = lst[k]
+        self.lock = True
+        try:
+            self.v_type.set(fxm.EFFECTS[e["type"]])
+            self.v_amount.set(round(e["amount"] * 100))
+            self.v_trig.set(fxm.TRIGGERS[e["trigger"]])
+            self.v_color.set(COLOR_LABELS[e["color"]])
+            self.v_offset.set(e.get("offset", 0.0))
+            self.v_decay.set(e.get("decay", 1.0))
+        finally:
+            self.lock = False
+
+    def from_ui(self):
+        return fxm.make_fx(FX_BY_LABEL.get(self.v_type.get(), "zoom"), min(1.0, max(0.0, float(self.v_amount.get()) / 100.0)),
+                           TRIG_BY_LABEL.get(self.v_trig.get(), "beat"), COLOR_BY_LABEL.get(self.v_color.get(), "cyan"),
+                           min(4.0, max(-4.0, float(self.v_offset.get()))), min(4.0, max(0.25, float(self.v_decay.get()))))
+
+    def _changed(self, select=None):
+        self.refresh(select)
+        self.changed()
+
+    def edit(self):
+        lst, k = self.items(), self.index()
+        if self.lock or k is None or k >= len(lst):
+            return
+        try:
+            lst[k] = self.from_ui()
+        except (tk.TclError, ValueError):
+            return
+        self.lst.delete(k)
+        self.lst.insert(k, self.text(lst[k]))
+        self.lst.selection_set(k)
+        self.changed()
+
+    def add(self):
+        lst = self.get_list(True)
+        if lst is None:
+            self.app.set_status("Zuerst ein Clip-Segment bzw. eine Spur wählen.", warn=True)
+            return
+        if len(lst) >= fxm.MAX_FX:
+            self.app.set_status("Höchstens %d Effekte." % fxm.MAX_FX, warn=True)
+            return
+        try:
+            lst.append(self.from_ui())
+        except (tk.TclError, ValueError):
+            return
+        self._changed(len(lst) - 1)
+
+    def remove(self):
+        lst, k = self.items(), self.index()
+        if k is None or k >= len(lst):
+            return
+        del lst[k]
+        self._changed(k)
+
+    def clear(self):
+        lst = self.items()
+        if lst:
+            del lst[:]
+            self._changed()
+
+    def apply_pack(self, name):
+        lst = self.get_list(True)
+        if lst is None:
+            self.app.set_status("Zuerst ein Clip-Segment bzw. eine Spur wählen.", warn=True)
+            return
+        lst[:] = fxm.pack_fx(name) if name else []
+        self._changed(0)
 
 
 # ------------------------------------------------------------------------------ Programm
@@ -401,8 +548,8 @@ class App:
         self.s_ain, self.s_aout = sv(cp.TEXT_IN["fade"]), sv(cp.TEXT_OUT["fade"])
         self.s_track, self.s_blend = sv(TRACK_LABELS[0]), sv(cp.BLENDS["normal"])
         self.s_opac, self.s_scale, self.s_px, self.s_py = nv(100.0), nv(100.0), nv(50.0), nv(50.0)
-        self.fx_type, self.fx_trig, self.fx_color = sv(fxm.EFFECTS["zoom"]), sv(fxm.TRIGGERS["beat"]), sv(COLOR_LABELS["cyan"])
-        self.fx_amount, self.fx_pack, self.fx_lock = nv(60.0), sv(next(iter(fxm.PACKS))), False
+        self.track_fx = {}                  # Effekte je Spur: {0..: [Effekte], "master": [Effekte]}
+        self.tfx_target = sv(MASTER_LABEL)
         self.m_pack, self.m_trans = sv(next(iter(fxm.PACKS))), sv(cp.TRANSITIONS["fade"])
         self._build()
         self.bpm_var.trace_add("write", lambda *a: self._on_bpm())
@@ -663,7 +810,16 @@ class App:
         right_sf.grid(row=1, column=2, sticky="ns", padx=(7, 14), pady=4)
         right = right_sf.inner
         self._build_seg_panel(right)
-        p, f = self._panel(right, "05 Clip-Rhythmus")
+        p, f = self._panel(right, "05 Spur-Effekte", edge=C["green"])
+        p.pack(fill="x", pady=(0, 8))
+        self._label(f, "Effekte für eine ganze Spur oder das Gesamtbild (liegen über allen Segmenten der Spur; Treffer/Anker gelten für den gerade laufenden Clip).",
+                    wraplength=270).pack(fill="x", pady=(0, 4))
+        rt = tk.Frame(f, bg=C["raised"])
+        rt.pack(fill="x", pady=(0, 4))
+        self._label(rt, "Ziel").pack(side="left")
+        self._combo(rt, self.tfx_target, [MASTER_LABEL] + TRACK_LABELS, width=20, on_select=self._on_tfx_target).pack(side="left", padx=6)
+        self.fx_track = FxEditor(self, f, self._track_fx_list, self._track_fx_changed)
+        p, f = self._panel(right, "06 Clip-Rhythmus")
         p.pack(fill="x", pady=(0, 8))
         self.lbl_opt = self._label(f, "kein Clip gewählt", dim=False, wraplength=270)
         self.lbl_opt.pack(fill="x", pady=(0, 4))
@@ -705,7 +861,7 @@ class App:
         self._check(f, "Ping-Pong (vor und zurück)", self.o_pp, self._apply_opts).pack(fill="x")
         self._check(f, "Rückwärts", self.o_rev, self._apply_opts).pack(fill="x")
 
-        p, f = self._panel(right, "06 Projekt & Ausgabe", edge=C["cyan"])
+        p, f = self._panel(right, "07 Projekt & Ausgabe", edge=C["cyan"])
         p.pack(fill="x", pady=(0, 8))
         g2 = tk.Frame(f, bg=C["raised"])
         g2.pack(fill="x")
@@ -1546,31 +1702,8 @@ class App:
         self._label(lay, "Bild-in-Bild: Größe unter 100 % - im Programmfenster mit der Maus verschieben.", wraplength=270).grid(
             row=4, column=0, columnspan=2, sticky="w")
         self._label(cf, "BEAT-EFFEKTE", dim=False).pack(fill="x", pady=(10, 2))
-        self.lst_fx = tk.Listbox(cf, bg=C["field"], fg=C["text"], selectbackground=C["cyan"], selectforeground=C["on_accent"],
-                                 font=self.f_small, relief="flat", highlightthickness=1, highlightbackground=C["line2"],
-                                 activestyle="none", height=4, exportselection=False)
-        self.lst_fx.pack(fill="x")
-        self.lst_fx.bind("<<ListboxSelect>>", lambda e: self._on_fx_select())
-        gf = tk.Frame(cf, bg=C["raised"])
-        gf.pack(fill="x", pady=(4, 0))
-        self._label(gf, "Effekt").grid(row=0, column=0, sticky="w", pady=2)
-        self._combo(gf, self.fx_type, list(FX_BY_LABEL), width=16, on_select=self._fx_edit).grid(row=0, column=1, padx=6, sticky="w")
-        self._label(gf, "Stärke %").grid(row=1, column=0, sticky="w", pady=2)
-        self._spin(gf, self.fx_amount, 0, 100, 5, width=6, cmd=self._fx_edit, fmt="%.0f").grid(row=1, column=1, padx=6, sticky="w")
-        self._label(gf, "Auslöser").grid(row=2, column=0, sticky="w", pady=2)
-        self._combo(gf, self.fx_trig, list(TRIG_BY_LABEL), width=16, on_select=self._fx_edit).grid(row=2, column=1, padx=6, sticky="w")
-        self._label(gf, "Farbe").grid(row=3, column=0, sticky="w", pady=2)
-        self._combo(gf, self.fx_color, list(COLOR_BY_LABEL), width=16, on_select=self._fx_edit).grid(row=3, column=1, padx=6, sticky="w")
-        gb = tk.Frame(cf, bg=C["raised"])
-        gb.pack(fill="x", pady=(4, 0))
-        self._btn(gb, "+ Neu", self._fx_add, w=70, bg=C["raised"]).pack(side="left", padx=(0, 4))
-        self._btn(gb, "Entfernen", self._fx_remove, w=96, bg=C["raised"]).pack(side="left", padx=(0, 4))
-        self._btn(gb, "Alle weg", self._fx_clear, w=84, bg=C["raised"]).pack(side="left")
-        gp = tk.Frame(cf, bg=C["raised"])
-        gp.pack(fill="x", pady=(6, 0))
-        self._combo(gp, self.fx_pack, list(fxm.PACKS), width=14).pack(side="left")
-        self._btn(gp, "Paket setzen", lambda: self._fx_pack_apply(self.fx_pack.get(), False), w=110, bg=C["raised"]).pack(side="left", padx=(6, 0))
-        self._label(cf, "Auslöser: Dauerhaft · Jeder Beat · Jeder Takt · Bass-Hit (nach Lied-Analyse). Stärke × Puls = Wirkung.", wraplength=270).pack(fill="x", pady=(2, 0))
+        self.fx_seg = FxEditor(self, cf, self._seg_fx_list, self._fx_changed)
+        self.lst_fx, self.fx_type, self.fx_amount = self.fx_seg.lst, self.fx_seg.v_type, self.fx_seg.v_amount      # (Selbsttest)
 
         tf = self.seg_text_f = tk.Frame(body, bg=C["raised"])
         self._label(tf, "Text").pack(fill="x")
@@ -1691,7 +1824,7 @@ class App:
                     self.seg_layer_f.pack(fill="x", after=self.seg_track_f)
                 self.seg_clip_f.pack(fill="x", before=self.seg_acts)
                 self.seg_order.pack(fill="x", pady=(4, 0))
-                self._refresh_fx_list()
+                self.fx_seg.refresh(0)
             else:
                 self.lbl_seg.configure(text="Text-Segment")
                 self.s_text.delete("1.0", "end")
@@ -1762,87 +1895,31 @@ class App:
         seg = self.segs[i] if i is not None and 0 <= i < len(self.segs) else None
         return seg if seg is not None and seg.kind == "clip" else None
 
-    @staticmethod
-    def _fx_text(e):
-        return "%s · %s · %d %%" % (fxm.EFFECTS[e["type"]], fxm.TRIGGERS[e["trigger"]], round(e["amount"] * 100))
+    def _seg_fx_list(self, create=False):
+        seg = self._cur_clip_seg()
+        return seg.fx if seg is not None else None
+
+    def _fx_changed(self):
+        self._redraw_tl()
+        self._refresh_preview(force=True)
 
     def _refresh_fx_list(self, select=None):
-        seg = self._cur_clip_seg()
-        self.lst_fx.delete(0, "end")
-        for e in (seg.fx if seg else []):
-            self.lst_fx.insert("end", self._fx_text(e))
-        if seg and seg.fx:
-            k = min(len(seg.fx) - 1, max(0, select if select is not None else 0))
-            self.lst_fx.selection_set(k)
-            self._on_fx_select()
-
-    def _fx_index(self):
-        sel = self.lst_fx.curselection()
-        return sel[0] if sel else None
+        self.fx_seg.refresh(select)
 
     def _on_fx_select(self):
-        seg, k = self._cur_clip_seg(), self._fx_index()
-        if seg is None or k is None or k >= len(seg.fx):
-            return
-        e = seg.fx[k]
-        self.fx_lock = True
-        try:
-            self.fx_type.set(fxm.EFFECTS[e["type"]])
-            self.fx_amount.set(round(e["amount"] * 100))
-            self.fx_trig.set(fxm.TRIGGERS[e["trigger"]])
-            self.fx_color.set(COLOR_LABELS[e["color"]])
-        finally:
-            self.fx_lock = False
-
-    def _fx_from_ui(self):
-        return fxm.make_fx(FX_BY_LABEL.get(self.fx_type.get(), "zoom"), min(1.0, max(0.0, float(self.fx_amount.get()) / 100.0)),
-                           TRIG_BY_LABEL.get(self.fx_trig.get(), "beat"), COLOR_BY_LABEL.get(self.fx_color.get(), "cyan"))
-
-    def _fx_changed(self, select=None):
-        self._refresh_fx_list(select)
-        self._redraw_tl()
-        self._refresh_preview(force=True)
+        self.fx_seg.on_select()
 
     def _fx_edit(self):
-        seg, k = self._cur_clip_seg(), self._fx_index()
-        if self.fx_lock or seg is None or k is None or k >= len(seg.fx):
-            return
-        try:
-            seg.fx[k] = self._fx_from_ui()
-        except (tk.TclError, ValueError):
-            return
-        self.lst_fx.delete(k)
-        self.lst_fx.insert(k, self._fx_text(seg.fx[k]))
-        self.lst_fx.selection_set(k)
-        self._redraw_tl()
-        self._refresh_preview(force=True)
+        self.fx_seg.edit()
 
     def _fx_add(self):
-        seg = self._cur_clip_seg()
-        if seg is None:
-            self.set_status("Effekte gehören zu einem Clip-Segment - zuerst eines wählen.", warn=True)
-            return
-        if len(seg.fx) >= fxm.MAX_FX:
-            self.set_status("Höchstens %d Effekte pro Segment." % fxm.MAX_FX, warn=True)
-            return
-        try:
-            seg.fx.append(self._fx_from_ui())
-        except (tk.TclError, ValueError):
-            return
-        self._fx_changed(len(seg.fx) - 1)
+        self.fx_seg.add()
 
     def _fx_remove(self):
-        seg, k = self._cur_clip_seg(), self._fx_index()
-        if seg is None or k is None or k >= len(seg.fx):
-            return
-        del seg.fx[k]
-        self._fx_changed(k)
+        self.fx_seg.remove()
 
     def _fx_clear(self):
-        seg = self._cur_clip_seg()
-        if seg is not None and seg.fx:
-            seg.fx = []
-            self._fx_changed()
+        self.fx_seg.clear()
 
     def _fx_pack_apply(self, name, to_selection):
         """Effekt-Paket (name; None = alle Effekte entfernen) auf das Segment bzw. die ganze Auswahl anwenden."""
@@ -1856,8 +1933,44 @@ class App:
             return
         for sg in targets:
             sg.fx = fxm.pack_fx(name) if name else []
+        self.fx_seg.refresh(0)
         self._fx_changed()
         self.set_status("%s auf %d Segment(e) angewendet." % ("Effekt-Paket „%s“" % name if name else "Effekte entfernt", len(targets)))
+
+    # ---- Spur-Effekte (ganze Spur bzw. Gesamtbild)
+    @staticmethod
+    def _tfx_from(d):
+        """Spur-Effekte aus einem (evtl. fremden) Dict uebernehmen: nur gueltige Spuren, bereinigte Effekte."""
+        out = {}
+        if isinstance(d, dict):
+            for k, v in d.items():
+                key = "master" if k == "master" else (int(k) if str(k).isdigit() and 0 <= int(k) < cp.TRACKS else None)
+                lst = fxm.clean_fx(v)
+                if key is not None and lst:
+                    out[key] = lst
+        return out
+
+    def _tfx_key(self):
+        v = self.tfx_target.get()
+        return "master" if v == MASTER_LABEL else TRACK_LABELS.index(v) if v in TRACK_LABELS else "master"
+
+    def _track_fx_list(self, create=False):
+        key = self._tfx_key()
+        if create:
+            return self.track_fx.setdefault(key, [])
+        return self.track_fx.get(key)
+
+    def _track_fx_changed(self):
+        self.track_fx = {k: v for k, v in self.track_fx.items() if v}          # leere Listen entfernen
+        self._redraw_tl()
+        self._refresh_preview(force=True)
+
+    def _on_tfx_target(self):
+        self.fx_track.refresh(0)
+
+    def set_track_fx_target(self, key):
+        self.tfx_target.set(MASTER_LABEL if key == "master" else TRACK_LABELS[key])
+        self._on_tfx_target()
 
     def _multi_trans(self):
         kind = TRANS_BY_LABEL.get(self.m_trans.get(), "fade")
@@ -1921,7 +2034,7 @@ class App:
 
     def _render_program(self, t, size=None):
         comp = cp.Composer(self.segs, self.bpm, size or self.pv_size, self.provider, self._fade(),
-                           onsets=self._onsets_beats(), bar_beats=self.bar)
+                           onsets=self._onsets_beats(), bar_beats=self.bar, track_fx=self.track_fx)
         comp._text_cache = self._text_cache             # Text-Bitmaps ueber Frames hinweg behalten
         return comp.render(t)
 
@@ -2344,6 +2457,8 @@ class App:
         if 0 < i1 - i0 <= 600:
             for t_ in ts[i0:i1]:
                 c.create_line(X(t_), top + song_h - 14, X(t_), top + song_h - 4, fill=C["green"])
+        if self.track_fx.get("master"):
+            c.create_text(W - 6, top + 9, anchor="e", fill=C["green"], font=self.f_small, text="GESAMTBILD FX%d" % len(self.track_fx["master"]))
         c.create_text(6, top + 9, anchor="w", fill=C["dim"], font=self.f_small,
                       text="LIED %s BPM %d/4%s" % (("%g" % self.bpm), bar, ("  ·  %d Bass-Hits" % len(ts)) if ts else ""))
         # ---- Raster
@@ -2368,9 +2483,9 @@ class App:
             yb = yv + hv - 2
             c.create_rectangle(0, yv, W, yb, width=1 if tr == self.active_track and n_tr > 1 else 0,
                                outline=mix(C["accent"], C["field"], 0.5), fill=C["field"])
-            if n_tr > 1:
+            if n_tr > 1 or self.track_fx.get(tr):
                 c.create_text(4, yv + hv - 9, anchor="w", font=self.f_small, fill=C["accent"] if tr == self.active_track else C["dim"],
-                              text="V%d" % (tr + 1))
+                              text="V%d" % (tr + 1) + ("  FX%d" % len(self.track_fx[tr]) if self.track_fx.get(tr) else ""))
             for idx, seg in enumerate(self.segs):
                 if seg.kind != "clip" or seg.track != tr:
                     continue
@@ -2726,7 +2841,8 @@ class App:
                           reverse=c.reverse, shift=c.shift, ref=c.ref, auto_mode=c.auto_mode)) for c in self.clips]
         segs = [s.to_dict() for s in self.segs]
         vars_ = dict(bpm=round(self.bpm, 3), adj=round(self.offset_adj, 4), vol=round(self._vol() * 100.0, 1),
-                     aspect=self.aspect_var.get(), res=self.res_var.get(), fps=self.fps_var.get(), fade=round(self._fade(), 2))
+                     aspect=self.aspect_var.get(), res=self.res_var.get(), fps=self.fps_var.get(), fade=round(self._fade(), 2),
+                     tfx=json.dumps({str(k): v for k, v in self.track_fx.items()}, sort_keys=True))
         sig = (tuple(id(c) for c, _ in clips),
                tuple((p["bpl_auto"], None if p["bpl_auto"] else p["bpl"], p["anchor"], p["snap"], p["pingpong"], p["reverse"],
                       p["shift"], p["ref"], p["auto_mode"]) for _, p in clips),
@@ -2771,6 +2887,8 @@ class App:
             return "Segment geändert"
         if [p for _, p in a["clips"]] != [p for _, p in b["clips"]]:
             return "Clip-Rhythmus geändert"
+        if a["vars"].get("tfx") != b["vars"].get("tfx"):
+            return "Spur-Effekte geändert"
         for k, name in (("bpm", "BPM"), ("vol", "Lautstärke"), ("adj", "Versatz")):
             if a["vars"][k] != b["vars"][k]:
                 return name + " geändert"
@@ -2791,6 +2909,8 @@ class App:
                 setattr(c, k, val)
             c.rebuild()
         self.segs = [cp.Seg.from_dict(d) for d in st["segs"]]
+        self.track_fx = self._tfx_from(json.loads(v.get("tfx") or "{}"))
+        self.fx_track.refresh(0)
         self.sel = min(self.sel, len(self.clips) - 1) if self.clips and self.sel is not None else (0 if self.clips else None)
         self.sel_seg, self.sel_objs = None, []
         self._refresh_list()
@@ -2857,6 +2977,7 @@ class App:
             "segments": [sg.to_dict() for sg in self.segs],
             "selected": self.sel, "selected_seg": self.sel_seg,
             "loop": {"a": self.loop_a, "b": self.loop_b, "on": bool(self.loop_var.get())},
+            "track_fx": {str(k): v for k, v in self.track_fx.items()},
             "tracks": self.track_count(),
         }
 
@@ -3244,6 +3365,7 @@ class App:
         self._song_gen += 1                 # laufende Lied-Analyse verwerfen
         self.clips, self.sel, self.segs, self.sel_seg = [], None, [], None
         self.sel_objs, self.n_tracks, self.active_track = [], 1, 0
+        self.track_fx = {}
         self.loop_a = self.loop_b = None
         self.loop_var.set(False)
         self.song, self.wave, self.bass, self.bass_abs, self._bass_cache = None, None, None, [], None
@@ -3303,6 +3425,7 @@ class App:
         self.loop_a, self.loop_b = (float(la), float(lb)) if ok_loop else (None, None)
         self.loop_var.set(bool(lp.get("on")) and ok_loop)
         self.n_tracks = int(num(d.get("tracks"), 1, cp.TRACKS, 1))
+        self.track_fx = self._tfx_from(d.get("track_fx"))
         self.active_track = 0
         missing, idx_map = [], {}
         for old_i, e in enumerate(d.get("clips") or []):
@@ -3451,6 +3574,7 @@ class App:
         clocks = {i: self.bass_clock() for i, c in enumerate(self.clips) if self._eff_ref(c) == "bass"}
         bpm, song, off, fade, vol = self.bpm, self.song, self.offset(), self._fade(), self._vol()
         onsets, bar_beats = list(self._onsets_beats()), self.bar
+        track_fx = {k: [dict(e) for e in v] for k, v in self.track_fx.items()}
 
         def work():
             def prog(k, total):
@@ -3458,7 +3582,7 @@ class App:
             return cp.export_project(segs, clips, bpm, size, int(fps), out,
                                      audio=song["path"] if song and fmt == "mp4" else None, audio_offset=off,
                                      clocks=clocks, fade=fade, until_song=until_song, progress=prog, song_volume=vol,
-                                     onsets=onsets, bar_beats=bar_beats)
+                                     onsets=onsets, bar_beats=bar_beats, track_fx=track_fx)
 
         def done(res_):
             self.exporting = False
@@ -4314,6 +4438,105 @@ def selftest(app, ffmpeg_out):
         pump(0.3)
         pump(until=ready)
         assert any(os.path.abspath(c.path) == os.path.abspath(g3) for c in app.clips), "Datei per WM_DROPFILES nicht angenommen"
+
+    # ---- 13) Spur-Effekte, Effekte am Clip (Treffer/Anker, Versatz, Laenge), bis zu 8 Spuren
+    assert len(TRACK_LABELS) == cp.TRACKS == 8, "8 Spuren"
+    app.select_seg(None)
+    app.track_fx = {}
+    app.set_track_fx_target("master")
+    app.fx_track.v_type.set(fxm.EFFECTS["strobe"])
+    app.fx_track.v_amount.set(100)
+    app.fx_track.v_trig.set(fxm.TRIGGERS["always"])
+    app.fx_track.add()
+    assert list(app.track_fx) == ["master"] and app.track_fx["master"][0]["type"] == "strobe", "Gesamtbild-Effekt angelegt"
+    app.pos = tt(2.0)
+    dark_m = app._render_program(app.pos)
+    app.fx_track.clear()
+    assert app.track_fx == {}, "leere Listen werden entfernt"
+    bright_m = app._render_program(app.pos)
+    assert dark_m.mean() < bright_m.mean() * 0.4, "Gesamtbild-Effekt wirkt in der Vorschau"
+    app.set_track_fx_target(1)
+    app.fx_track.apply_pack("Cyberpunk")
+    assert len(app.track_fx[1]) == 4 and app.fx_track.lst.size() == 4
+    app._redraw_tl()                                                       # Spur-Marke wird gezeichnet
+    app.fx_track.clear()
+    assert 1 not in app.track_fx
+    # Effekte am Clip: Anker-Frame mit Versatz und Laenge
+    seg = [s for s in csegs() if s.track == 0][0]
+    app.select_seg(app.segs.index(seg))
+    ck = app.clips[seg.clip]
+    seg.fx = []
+    app.fx_seg.v_type.set(fxm.EFFECTS["strobe"])
+    app.fx_seg.v_amount.set(100)
+    app.fx_seg.v_trig.set(fxm.TRIGGERS["anchor"])
+    app.fx_seg.v_offset.set(0.5)
+    app.fx_seg.v_decay.set(2.0)
+    app.fx_seg.add()
+    e0 = seg.fx[0]
+    assert (e0["trigger"], e0["offset"], e0["decay"]) == ("anchor", 0.5, 2.0), e0
+    assert "Beat" in app.lst_fx.get(0) and "Anker" in app.lst_fx.get(0), app.lst_fx.get(0)
+    ev = cp.clip_event_beats(seg, ck.plan, app.bass_clock() if app._eff_ref(ck) == "bass" else None, 60.0 / app.bpm, "anchor", seg.start, seg.end)
+    assert ev and abs(ev[0] - seg.start) < 1e-6, "Anker-Ereignis am Segmentanfang: %s" % ev[:3]
+    keep = app.segs
+    app.segs = [seg]
+    try:
+        before = app._render_program(tt(ev[0])).mean()                      # Puls beginnt erst nach dem Versatz
+        peak = app._render_program(tt(ev[0] + 0.5)).mean()
+        later = app._render_program(tt(ev[0] + 0.5 + 0.9 * ck.plan.bpl)).mean() if ck.plan.bpl > 1 else peak
+    finally:
+        app.segs = keep
+    assert peak < before * 0.5, "Anker-Ausloeser: Spitze %.1f gegen %.1f vor dem Versatz" % (peak, before)
+    seg.fx = []
+    # Projekt: Spur-Effekte, Versatz und Laenge bleiben erhalten
+    seg.fx = [fxm.make_fx("zoom", 0.7, "hit", "gelb", 0.25, 1.5)]
+    app.set_track_fx_target(0)
+    app.fx_track.apply_pack("Hologramm")
+    pj7 = os.path.join(tmp, "proj", "tfx" + PROJECT_EXT)
+    assert app.save_project(path=pj7)
+    want_t = [dict(e) for e in app.track_fx[0]]
+    app._reset_project()
+    assert app.track_fx == {}
+    assert app.load_project(pj7)
+    pump(until=lambda: ready() and app.song is not None)
+    assert app.track_fx.get(0) == want_t, "Spur-Effekte im Projekt"
+    got = next(s for s in csegs() if s.fx and s.fx[0]["trigger"] == "hit")
+    assert (got.fx[0]["offset"], got.fx[0]["decay"], got.fx[0]["color"]) == (0.25, 1.5, "gelb"), got.fx
+    # Rueckgaengig fuer Spur-Effekte
+    app._undo_tick(force=True)
+    app.set_track_fx_target("master")
+    app.fx_track.apply_pack("Strobe")
+    app._undo_tick(force=True)
+    assert "master" in app.track_fx
+    assert app.undo() and "master" not in app.track_fx and 0 in app.track_fx, "Undo der Spur-Effekte"
+    assert app.redo() and "master" in app.track_fx, "Redo der Spur-Effekte"
+    app.track_fx = {}
+    app.fx_track.refresh(0)
+    # bis zu 8 Spuren
+    app.n_tracks, app.active_track = 1, 0
+    h3 = None
+    for _ in range(12):
+        app.add_track(1)
+    assert app.track_count() == cp.TRACKS and app.active_track == cp.TRACKS - 1, "8 Spuren erreichbar, nicht mehr"
+    app.add_segment(csegs()[0].clip, start=0.0, length=4.0)
+    top = app.segs[-1]
+    assert top.track == 7
+    app.pos = tt(1.0)
+    assert app._render_program(app.pos).shape[2] == 3
+    app._redraw_tl()
+    app.add_track(-1)
+    assert app.track_count() == cp.TRACKS, "Spur mit Clip bleibt sichtbar"
+    app.select_seg(app.segs.index(top))
+    app.delete_seg()
+    app.add_track(-1)
+    assert app.track_count() == cp.TRACKS - 1
+    assert app.run_autocut(list(range(len(app.clips))), 0.0, 8.0, "bar", 1, "seq", 7) == 2 and app.track_count() == cp.TRACKS
+    # Export: Gesamtbild-Effekt kommt im Video an
+    app.track_fx = {"master": [fxm.make_fx("strobe", 1.0, "always")]}
+    pth = export("spurfx")
+    inf = rl.probe(pth)
+    frs = rl.read_frames(pth, 5, inf["width"], inf["height"])
+    assert float(frs.mean()) < 25, "Gesamtbild-Effekt im Export (Mittel %.1f)" % float(frs.mean())
+    app.track_fx = {}
 
     # ---- 12) Updates: Release finden, Dialog, Pruefsumme, Installation anstossen (ohne echtes Netz)
     import hashlib

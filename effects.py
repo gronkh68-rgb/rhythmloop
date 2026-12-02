@@ -16,7 +16,10 @@ EFFECTS = {
     "hue": "Farbwechsel", "pixel": "Pixel", "strobe": "Strobe", "vignette": "Vignette", "holo": "Hologramm",
     "invert": "Invertieren", "mirror": "Spiegeln",
 }
-TRIGGERS = {"always": "Dauerhaft", "beat": "Jeder Beat", "bar": "Jeder Takt", "bass": "Bass-Hit"}
+TRIGGERS = {"always": "Dauerhaft", "beat": "Jeder Beat", "bar": "Jeder Takt", "bass": "Bass-Hit",
+            "hit": "Treffer des Clips", "anchor": "Anker-Frame (1x je Loop)"}
+CLIP_TRIGGERS = ("hit", "anchor")        # haengen am gespielten Clip (Rhythmus-Einstellungen), nicht am Lied
+GEOMETRIC = {"zoom", "shake", "wave", "glitch", "mirror", "pixel"}     # bewegen auch die Deckkraft einer Spur-Ebene
 COLORS = {"cyan": (0, 240, 255), "gelb": (252, 238, 9), "magenta": (255, 42, 160), "rot": (255, 42, 85),
           "gruen": (45, 255, 179), "weiss": (255, 255, 255)}
 GRADES = {   # (Schatten, Lichter) fuer "Cyber-Farben"
@@ -39,8 +42,12 @@ PACKS = {
 }
 
 
-def make_fx(type_, amount=0.6, trigger="beat", color="cyan"):
-    return {"type": type_, "amount": float(amount), "trigger": trigger, "color": color}
+def make_fx(type_, amount=0.6, trigger="beat", color="cyan", offset=0.0, decay=1.0):
+    """offset: Verschiebung des Pulses in Beats (+ = spaeter); decay: Pulslaenge (1 = normal, 2 = doppelt so lang, 0.5 = kurz)."""
+    return {"type": type_, "amount": float(amount), "trigger": trigger, "color": color, "offset": float(offset), "decay": float(decay)}
+
+
+clamp_ = lambda v, lo, hi: min(hi, max(lo, float(v)))   # noqa: E731
 
 
 def clean_fx(lst):
@@ -55,7 +62,9 @@ def clean_fx(lst):
         a = min(1.0, max(0.0, float(a))) if isinstance(a, (int, float)) and not isinstance(a, bool) else 0.6
         trg = d.get("trigger") if d.get("trigger") in TRIGGERS else "beat"
         col = d.get("color") if d.get("color") in COLORS else "cyan"
-        out.append({"type": d["type"], "amount": a, "trigger": trg, "color": col})
+        num = lambda v, lo, hi, df: clamp_(v, lo, hi) if isinstance(v, (int, float)) and not isinstance(v, bool) else df  # noqa: E731
+        out.append({"type": d["type"], "amount": a, "trigger": trg, "color": col, "offset": num(d.get("offset"), -4.0, 4.0, 0.0),
+                    "decay": num(d.get("decay"), 0.25, 4.0, 1.0)})
         if len(out) >= MAX_FX:
             break
     return out
@@ -66,23 +75,25 @@ def pack_fx(name):
 
 
 # ----------------------------------------------------------------------------------------------- Puls
-def pulse(trigger, b, bar_beats=4.0, onsets=None):
-    """Staerke 0..1 zum Zeitpunkt b (Beats). Beat/Takt: Spitze am Anfang, danach abklingend. Bass: am Bass-Hit."""
+def pulse(trigger, b, bar_beats=4.0, onsets=None, events=None, offset=0.0, decay=1.0):
+    """Staerke 0..1 zum Zeitpunkt b (Beats). Beat/Takt: Spitze am Anfang, danach abklingend. Bass/Treffer/Anker: am jeweiligen
+    Zeitpunkt (Listen `onsets` bzw. `events[trigger]`, in Beats). offset verschiebt den Puls, decay streckt/staucht ihn."""
+    b = b - offset
+    d = max(decay, 0.05)
     if trigger == "always":
         return 1.0
     if trigger == "beat":
-        return (1.0 - (b % 1.0)) ** 3
+        return (1.0 - (b % 1.0)) ** (3.0 / d)
     if trigger == "bar":
         bb = max(1e-6, bar_beats)
-        return (1.0 - (b % bb) / bb) ** 3
-    if trigger == "bass":
-        if not onsets:
-            return 0.0
-        i = bisect.bisect_right(onsets, b + 1e-9) - 1
-        if i < 0:
-            return 0.0
-        return math.exp(-(b - onsets[i]) / 0.3)
-    return 0.0
+        return (1.0 - (b % bb) / bb) ** (3.0 / d)
+    lst = onsets if trigger == "bass" else (events or {}).get(trigger) if trigger in CLIP_TRIGGERS else None
+    if not lst:
+        return 0.0
+    i = bisect.bisect_right(lst, b + 1e-9) - 1
+    if i < 0:
+        return 0.0
+    return math.exp(-(b - lst[i]) / (0.3 * d))
 
 
 # ----------------------------------------------------------------------------------------------- Helfer
@@ -305,9 +316,24 @@ def apply_effect(img, type_, strength, t, color="cyan"):
     return _FUNCS[type_](img, min(1.0, strength), t, COLORS.get(color, COLORS["cyan"]))
 
 
-def apply_fx(img, fx_list, b, t, bar_beats=4.0, onsets=None):
-    """Alle Effekte der Liste nacheinander anwenden; b = Zeit in Beats, t = Sekunden."""
+def apply_fx(img, fx_list, b, t, bar_beats=4.0, onsets=None, events=None):
+    """Alle Effekte der Liste nacheinander anwenden; b = Zeit in Beats, t = Sekunden; events = {"hit": [...], "anchor": [...]} in Beats."""
     for e in fx_list:
-        p = pulse(e.get("trigger", "beat"), b, bar_beats, onsets)
+        p = pulse(e.get("trigger", "beat"), b, bar_beats, onsets, events, float(e.get("offset", 0.0)), float(e.get("decay", 1.0)))
         img = apply_effect(img, e.get("type"), float(e.get("amount", 0.6)) * p, t, e.get("color", "cyan"))
     return img
+
+
+def apply_fx_layer(rgb, alpha, fx_list, b, t, bar_beats=4.0, onsets=None, events=None):
+    """Effekte auf eine Ebene mit Deckkraft (rgb uint8 (h, w, 3), alpha float 0..1 (h, w)). Bewegende Effekte (Zoom, Wackeln, Welle,
+    Glitch, Spiegeln, Pixel) bewegen die Deckkraft mit, Farbeffekte wirken nur auf die Farbe. Rueckgabe: (rgb, alpha)."""
+    a3 = np.repeat((np.clip(alpha, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)[..., None], 3, axis=2)
+    for e in fx_list:
+        p = pulse(e.get("trigger", "beat"), b, bar_beats, onsets, events, float(e.get("offset", 0.0)), float(e.get("decay", 1.0)))
+        k = float(e.get("amount", 0.6)) * p
+        if k < 0.002 or e.get("type") not in _FUNCS:
+            continue
+        rgb = apply_effect(rgb, e["type"], k, t, e.get("color", "cyan"))
+        if e["type"] in GEOMETRIC:
+            a3 = apply_effect(a3, e["type"], k, t, e.get("color", "cyan"))
+    return rgb, a3[..., 0].astype(np.float32) / 255.0
