@@ -42,6 +42,19 @@ Windows meldet beim ersten Start evtl. „Unbekannter Herausgeber“ (SmartScree
 - **Dateien ins Fenster ziehen** (Windows): Videos/GIFs → Clips, Audio → Lied, `.rlp` → Projekt öffnen.
 - **Automatische Sicherung:** alle 30 s (nur bei ungespeicherten Änderungen) nach `%APPDATA%\RhythmLoop\autosave.rlp`. Nach einem Absturz fragt das Programm beim nächsten Start, ob es wiederherstellen soll; Speichern und normales Beenden löschen die Sicherung.
 
+## Neu in 3.7: Clip-Editor (Frame für Frame, zuschneiden, Ankerframe finden)
+
+*Clip bearbeiten …* (Knopf unter der Clip-Liste, Doppelklick auf einen Clip, Taste `E`, oder *Frame für Frame …* im Bereich Clip-Rhythmus) öffnet ein eigenes Fenster für **einen Clip**:
+
+- **Frame für Frame:** Bild groß, mit ◀/▶-Schritten (±1, ±10), Schieberegler, `←`/`→` (Umschalt = 10), Springen zum **vorherigen/nächsten Treffer** (`↑`/`↓`) und **Abspielen** (nur den Loop oder den ganzen Clip, ¼×/½×/1×). Darunter eine **Balkenreihe: Änderung jedes Frames** gegenüber dem Vor-Frame, mit den erkannten **Treffern** (gelb), **Anfang/Ende** (grün), **Anker** (gelb, gestrichelt = automatisch) und der aktuellen Position. Mausrad zoomt, Klick/Ziehen wählt das Frame.
+- **Ansichten:** *Normal*, *Zwiebelhaut* (Vor-Frame rötlich, Nach-Frame bläulich über dem aktuellen), *Differenz* (wo sich gegenüber dem Vor-Frame etwas bewegt) und *Vor | Jetzt | Nach* nebeneinander.
+- **Zuschneiden:** Anfang und Ende des Loops frei wählen (Zahlenfelder, `I` = Anfang auf das aktuelle Frame, `O` = Ende). Treffer, Bewegung und Beats-pro-Loop-Vorschläge werden für den gewählten Bereich neu berechnet; Vorschau, Export, Clip-Ton und Projekt benutzen den Zuschnitt. *Loop automatisch* stellt die erkannte Schleife wieder her.
+- **Naht:** Der Übergang vom letzten zum ersten Frame wird gezeigt (links letztes, rechts erstes) und bewertet: *nahtlos*, *leichter/deutlicher Sprung* oder *Doppelbild* (der Clip steht an der Naht kurz still). *Naht optimieren* sucht ±12 Frames um Anfang und Ende nach dem glattesten Übergang.
+- **Ankerframe:** Das Anker-Frame fällt auf Beat 1 des Loops. Du setzt es mit `A` auf das aktuelle Frame, per Zahl oder per Doppelklick auf einen **Vorschlag** (die Treffer, stärkste zuerst, plus das Frame mit der größten Änderung). *Automatisch* = stärkster Treffer. Die Effekt-Auslöser „Anker-Frame“ und „Treffer des Clips“ folgen dem Anker sofort.
+- Das Fenster ändert den Clip erst bei **Übernehmen** (ein Rückgängig-Schritt).
+
+Grenzen: Der Editor liest bis zu 1500 Frames; die Bilder im Editor sind verkleinert (höchstens 640 px breit, bei langen Clips kleiner), damit der Speicher reicht. Der Export benutzt weiterhin die Originalauflösung.
+
 ## Neu in 3.6: Effekte am Clip ausrichten, Spur-Effekte, 8 Spuren
 
 - **Auslöser am Clip:** Zusätzlich zu *Dauerhaft / Jeder Beat / Jeder Takt / Bass-Hit* gibt es **Treffer des Clips** (jeder erkannte Treffer-Frame, genau dort, wo der Clip ihn abspielt) und **Anker-Frame (1× je Loop)**. Beide folgen den Rhythmus-Einstellungen des Clips: Beats pro Loop, Anker-Frame, Versatz, „Treffer einzeln auf Beats ziehen“, Ping-Pong, Rückwärts, Loop-Start am Segmentanfang und der Bass-Bezug (dann liegen Treffer/Anker auf den Bass-Hits). Ändert man den Anker oder die Beats pro Loop, wandern die Effekte mit.

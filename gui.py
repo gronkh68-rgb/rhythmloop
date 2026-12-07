@@ -23,6 +23,7 @@ from tkinter import font as tkfont
 import numpy as np
 
 import autocut as ac
+import clipedit
 import compose as cp
 import dnd
 import effects as fxm
@@ -275,6 +276,8 @@ class Clip:
         self.shift = 0.0
         self.ref = "grid"           # "grid" = BPM-Raster, "bass" = Bass-Hits des Liedes
         self.auto_mode = "balanced"  # Ziel der Automatik: balanced / bar / hits / tempo
+        self.trim = None            # von Hand zugeschnittener Loop-Bereich (Anfang, Laenge in Frames) oder None = automatisch erkannt
+        self.auto_ana = None        # Analyse mit dem automatisch erkannten Loop (Grundlage fuer 'Loop automatisch' im Clip-Editor)
         self.plan = None
         self.photos = {}
         self.gen = 0            # erhoeht sich bei jedem Neuladen der Frames (verwirft veraltete Ergebnisse)
@@ -524,6 +527,7 @@ class App:
         self.o_snap, self.o_pp, self.o_rev = tk.BooleanVar(value=True), tk.BooleanVar(value=False), tk.BooleanVar(value=False)
 
         self.segs, self.sel_seg, self._drag = [], None, None   # Zeitleiste: Segmente (Clips + Text), Auswahl, Ziehen
+        self.clip_editor = None
         self.sel_objs = []                  # Mehrfachauswahl (Seg-Objekte); sel_seg = Hauptauswahl (Index)
         self.n_tracks, self.active_track = 1, 0       # sichtbare Videospuren (1..4), Spur fuer neue Clips
         self.loop_a, self.loop_b = None, None         # Schleifenbereich A-B in Beats
@@ -726,6 +730,8 @@ class App:
         rowb.pack(fill="x", pady=(6, 0))
         self._btn(rowb, "Clip entfernen", self.remove_clip, w=118, bg=C["raised"]).pack(side="left")
         self._btn(rowb, "Nochmal einsetzen", self.add_selected_to_timeline, w=140, bg=C["raised"]).pack(side="left", padx=(6, 0))
+        self._btn(f, "Clip bearbeiten: Frame für Frame, zuschneiden, Anker ... (E)", self.open_clip_editor, w=360, bg=C["raised"]).pack(anchor="w", pady=(6, 0))
+        self.lst.bind("<Double-Button-1>", lambda e: self.root.after(10, self.open_clip_editor))
         self._label(f, "Liste = alle geladenen Clips (×N = so oft in der Zeitleiste). Ein Clip darf beliebig oft in der Zeitleiste liegen.", wraplength=270).pack(fill="x", pady=(6, 0))
 
         p, f = self._panel(left, "03 Analyse", edge=C["cyan"])
@@ -855,6 +861,7 @@ class App:
         self._label(grid, "Anker-Frame").grid(row=1, column=0, sticky="w", pady=3)
         self._spin(grid, self.o_anchor, 0, 9999, 1, width=5, cmd=self._apply_opts).grid(row=1, column=1, padx=6)
         self._btn(grid, "Treffer", self._auto_anchor, w=52, bg=C["raised"]).grid(row=1, column=2)
+        self._btn(grid, "Frame für Frame ...", self.open_clip_editor, w=170, bg=C["raised"]).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self._label(grid, "Versatz (Beats)").grid(row=2, column=0, sticky="w", pady=3)
         self._spin(grid, self.o_shift, -4, 4, 0.125, width=5, cmd=self._apply_opts, fmt="%.3f").grid(row=2, column=1, padx=6)
         self._check(f, "Treffer einzeln auf Beats ziehen", self.o_snap, self._apply_opts).pack(fill="x", pady=(6, 0))
@@ -902,6 +909,7 @@ class App:
         r.bind("<i>", guard(self.set_loop_a))
         r.bind("<o>", guard(self.set_loop_b))
         r.bind("<l>", guard(self.toggle_loop))
+        r.bind("<e>", guard(self.open_clip_editor))
         r.bind("<s>", guard(self.split_seg))
         r.bind("<S>", guard(self.split_seg))
         r.bind("<Control-d>", lambda e: (self.duplicate_seg(), "break")[1])
@@ -1015,6 +1023,55 @@ class App:
         self._layout_tiles()
         self._redraw_tl()
 
+    def open_clip_editor(self, clip=None):
+        """Eigenes Fenster: Frame fuer Frame durchgehen, Loop zuschneiden, Ankerframe finden."""
+        c = clip or self.clip
+        if c is None or not c.ready:
+            self.set_status("Zuerst einen fertig geladenen Clip in der Liste wählen.", warn=True)
+            return None
+        if self.clip_editor is not None:
+            try:
+                self.clip_editor.win.lift()
+                self.clip_editor.win.focus_force()
+                return self.clip_editor
+            except tk.TclError:
+                self.clip_editor = None
+        self.clip_editor = clipedit.ClipEditor(self, c, C, ScrollFrame, self.apply_clip_edit)
+        return self.clip_editor
+
+    def apply_clip_edit(self, c, start, length, anchor, frames, g):
+        """Ergebnis des Clip-Editors uebernehmen: Loop-Bereich, Treffer, Vorschau-Frames, Anker; ein Verlaufsschritt."""
+        base = c.auto_ana or c.ana
+        auto = base["loop"]
+        c.trim = None if (start, length) == (auto["start"], auto["length"]) else (int(start), int(length))
+        region = rl.analyze_region(g, start, length, base["fps"])
+        c.ana = {**base, **region} if c.trim else base
+        c.frames = np.ascontiguousarray(frames[start:start + length])
+        c.anchor = None if anchor is None else max(0, min(int(anchor) - start, length - 1))
+        c.gen += 1
+        c.photos = {}
+        self.provider.cache.clear()
+        for k in [k for k in self._aud_cache if k[0] == c.path]:
+            del self._aud_cache[k]
+        if c.bpl_auto:
+            self._default_bpl(c)
+        c.rebuild()
+        self._refresh_list()
+        self._layout_tiles()
+        self._load_opts()
+        self._redraw_tl()
+        self._refresh_preview(force=True)
+        self.set_status("%s: Loop Frame %d-%d (%d Frames), Anker Frame %s." % (
+            c.name, start, start + length - 1, length, "automatisch" if anchor is None else anchor))
+
+    def _attach_clip_payload(self, c):
+        """Verlaufsschritte, die vor dem Fertigladen des Clips aufgenommen wurden, kennen seine Analyse/Frames noch nicht - nachtragen
+        (nur dort, wo der Zuschnitt derselbe ist), damit 'Rueckgaengig' spaeter wieder auf diese Frames zurueckkommt."""
+        for st in [self._committed] + self._undo + self._redo:
+            for cc, p in (st["clips"] if st else []):
+                if cc is c and "ana" not in p and p.get("trim") == c.trim:
+                    p["ana"], p["frames"] = c.ana, c.frames
+
     def _load_clip(self, c, analyze=True):
         c.gen += 1
         gen = c.gen
@@ -1026,7 +1083,14 @@ class App:
 
         def work():
             if analyze or c.ana is None:
-                c.ana = rl.analyze(c.path)
+                c.auto_ana = c.ana = rl.analyze(c.path)
+            if c.trim and c.auto_ana is not None:              # von Hand zugeschnitten: Treffer und Bewegung fuer diesen Bereich neu rechnen
+                gr = rl.read_frames(c.path, c.auto_ana["fps"], rl.ANALYSIS_SIZE, rl.ANALYSIS_SIZE, gray=True, max_frames=rl.ANALYSIS_MAX_FRAMES)
+                ts, tl = c.trim
+                if ts + tl <= len(gr):
+                    c.ana = {**c.auto_ana, **rl.analyze_region(gr.reshape(len(gr), -1).astype(np.float32), ts, tl, c.auto_ana["fps"])}
+                else:
+                    c.trim, c.ana = None, c.auto_ana
             a = c.ana
             s, L = a["loop"]["start"], a["loop"]["length"]
             pw = PREVIEW_W
@@ -1047,6 +1111,7 @@ class App:
             else:
                 _, fr = payload
                 c.frames, c.state, c.error = fr, "bereit", None
+                self._attach_clip_payload(c)
                 if c.bpl_auto:
                     self._default_bpl(c)
                 c.rebuild()
@@ -1172,7 +1237,8 @@ class App:
         lp = a["loop"]
         self.lbl_ana.configure(text="%dx%d @ %.1f fps\nLoop: %d Frames = %.2f s (%s)\nKonfidenz: %d%% %s\nTreffer: %s\nAbstand: %s s" % (
             a["width"], a["height"], a["fps"], lp["length"], lp["seconds"],
-            "wiederholt" if lp["mode"] == "periodic" else "ganzer Clip", round(lp["confidence"] * 100),
+            "wiederholt" if lp["mode"] == "periodic" else "von Hand: Frame %d-%d" % (lp["start"], lp["start"] + lp["length"] - 1) if lp["mode"] == "manual" else "ganzer Clip",
+            round(lp["confidence"] * 100),
             "hoch" if lp["confidence"] > .6 else "niedrig", ", ".join("F%d" % h["frame"] for h in a["hits"]),
             " / ".join(str(x) for x in a["hit_gap_seconds"])))
         m = a["motion"]
@@ -2838,14 +2904,15 @@ class App:
         das Nachladen eines Clips keinen Verlaufsschritt erzeugt.
         """
         clips = [(c, dict(bpl=c.bpl, bpl_auto=c.bpl_auto, anchor=c.anchor, snap=c.snap, pingpong=c.pingpong,
-                          reverse=c.reverse, shift=c.shift, ref=c.ref, auto_mode=c.auto_mode)) for c in self.clips]
+                          reverse=c.reverse, shift=c.shift, ref=c.ref, auto_mode=c.auto_mode, trim=c.trim,
+                          **(dict(ana=c.ana, frames=c.frames) if c.ready else {}))) for c in self.clips]
         segs = [s.to_dict() for s in self.segs]
         vars_ = dict(bpm=round(self.bpm, 3), adj=round(self.offset_adj, 4), vol=round(self._vol() * 100.0, 1),
                      aspect=self.aspect_var.get(), res=self.res_var.get(), fps=self.fps_var.get(), fade=round(self._fade(), 2),
                      tfx=json.dumps({str(k): v for k, v in self.track_fx.items()}, sort_keys=True))
         sig = (tuple(id(c) for c, _ in clips),
                tuple((p["bpl_auto"], None if p["bpl_auto"] else p["bpl"], p["anchor"], p["snap"], p["pingpong"], p["reverse"],
-                      p["shift"], p["ref"], p["auto_mode"]) for _, p in clips),
+                      p["shift"], p["ref"], p["auto_mode"], p["trim"]) for _, p in clips),
                tuple(tuple(sorted(d.items())) for d in segs), tuple(sorted(vars_.items())))
         return {"sig": sig, "clips": clips, "segs": segs, "vars": vars_}
 
@@ -2885,7 +2952,10 @@ class App:
             return "Segment hinzugefügt" if len(b["segs"]) > len(a["segs"]) else "Segment entfernt"
         if a["segs"] != b["segs"]:
             return "Segment geändert"
-        if [p for _, p in a["clips"]] != [p for _, p in b["clips"]]:
+        if [p.get("trim") for _, p in a["clips"]] != [p.get("trim") for _, p in b["clips"]]:
+            return "Clip-Zuschnitt geändert"
+        if [{k: v for k, v in p.items() if k not in ("ana", "frames")} for _, p in a["clips"]] != \
+                [{k: v for k, v in p.items() if k not in ("ana", "frames")} for _, p in b["clips"]]:
             return "Clip-Rhythmus geändert"
         if a["vars"].get("tfx") != b["vars"].get("tfx"):
             return "Spur-Effekte geändert"
@@ -2905,8 +2975,15 @@ class App:
         self.offset_adj = v["adj"]
         self.clips = [c for c, _ in st["clips"]]
         for c, p in st["clips"]:
+            p = dict(p)
+            if p.get("trim") == c.trim:                      # Zuschnitt unveraendert: Analyse/Frames nicht anfassen (koennen neu geladen sein)
+                p.pop("ana", None), p.pop("frames", None)
             for k, val in p.items():
                 setattr(c, k, val)
+            if "frames" in p:                               # Zuschnitt rueckgaengig: andere Frames -> Vorschau-Cache verwerfen
+                c.gen += 1
+                c.photos = {}
+                self.provider.cache.clear()
             c.rebuild()
         self.segs = [cp.Seg.from_dict(d) for d in st["segs"]]
         self.track_fx = self._tfx_from(json.loads(v.get("tfx") or "{}"))
@@ -2973,7 +3050,7 @@ class App:
                          "volume": round(self._vol() * 100.0, 1)},
             "clips": [{**entry(c.path), "bpl": c.bpl, "bpl_auto": c.bpl_auto, "anchor": c.anchor, "snap": c.snap,
                        "pingpong": c.pingpong, "reverse": c.reverse, "shift": c.shift, "ref": c.ref,
-                       "auto_mode": c.auto_mode} for c in self.clips],
+                       "auto_mode": c.auto_mode, "trim": list(c.trim) if c.trim else None} for c in self.clips],
             "segments": [sg.to_dict() for sg in self.segs],
             "selected": self.sel, "selected_seg": self.sel_seg,
             "loop": {"a": self.loop_a, "b": self.loop_b, "on": bool(self.loop_var.get())},
@@ -3442,6 +3519,9 @@ class App:
             c.shift = num(e.get("shift"), -4, 4, 0.0)
             c.ref = pick(e.get("ref"), REF_LABELS, "grid")
             c.auto_mode = pick(e.get("auto_mode"), rl.SUGGEST_MODES, "balanced")
+            tr = e.get("trim")
+            c.trim = (int(tr[0]), int(tr[1])) if isinstance(tr, list) and len(tr) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in tr) \
+                and tr[0] >= 0 and tr[1] >= 1 else None
             idx_map[old_i] = len(self.clips)             # Index in der Bibliothek kann sich verschieben (fehlende Dateien)
             self.clips.append(c)
             self._load_clip(c)
@@ -4539,6 +4619,124 @@ def selftest(app, ffmpeg_out):
     frs = rl.read_frames(pth, 5, inf["width"], inf["height"])
     assert float(frs.mean()) < 25, "Gesamtbild-Effekt im Export (Mittel %.1f)" % float(frs.mean())
     app.track_fx = {}
+
+    # ---- 14) Clip-Editor: Frame fuer Frame, zuschneiden, Anker, Naht
+    app.select(0)
+    c14 = app.clips[0]
+    assert c14.ready and c14.auto_ana is not None
+    n_loop0, loop0 = len(c14.frames), dict(c14.ana["loop"])
+    app._undo_tick(force=True)
+    ed = app.open_clip_editor(c14)
+    pump(until=lambda: ed.loaded)
+    assert ed.n >= 2 and ed.frames.shape[0] == ed.n and len(ed.steps) == ed.n, "Editor hat alle Frames geladen"
+    assert app.open_clip_editor(c14) is ed, "nur ein Editor-Fenster"
+    ed.goto(5)
+    assert ed.cur == 5 and int(ed.slider.get()) == 5, "springen"
+    ed.step(1)
+    ed.step(-2)
+    assert ed.cur == 4
+    ed.goto(10 ** 6)
+    assert ed.cur == ed.n - 1, "am Ende anhalten"
+    ed.goto(-3)
+    assert ed.cur == 0
+    for m in clipedit.MODES:                                                   # alle Darstellungen zeichnen sich
+        ed.v_mode.set(m)
+        ed.goto(3)
+        ed._draw_view()
+        img = ed.compose_image()
+        assert img.shape[0] == ed.frames.shape[1] and img.dtype == np.uint8, m
+        if m.startswith("Vor"):
+            assert img.shape[1] == 3 * ed.frames.shape[2], "Dreifach-Ansicht"
+    ed.v_mode.set(clipedit.MODES[0])
+    ed.zoom(2.0)
+    assert ed.view1 - ed.view0 < ed.n or ed.n <= 8
+    ed.zoom_loop()
+    ed.zoom_all()
+    assert (ed.view0, ed.view1) == (0.0, float(ed.n))
+    # Treffer: Sprung zum naechsten/vorherigen Treffer
+    ed.goto(0)
+    hit_frames = sorted({ed.a_in + h["frame"] for h in ed.hits})
+    assert hit_frames and ed.cands, "Treffer und Anker-Vorschlaege"
+    ed.jump_hit(1)
+    assert ed.cur in hit_frames and ed.cur == next((f for f in hit_frames if f > 0), hit_frames[0])
+    # Zuschneiden: Anfang/Ende setzen
+    lo, hi = 4, min(ed.n - 1, 30)
+    ed.set_in(lo)
+    ed.set_out(hi)
+    assert (ed.a_in, ed.a_out) == (lo, hi + 1) and ed.v_out.get() == hi, "Anfang/Ende gesetzt"
+    ed.set_in(hi + 5)                                                          # Anfang hinter das Ende: Ende wird mitgenommen, mind. 2 Frames
+    assert ed.a_out - ed.a_in >= 2
+    ed.set_in(lo)
+    ed.set_out(hi)
+    ed.goto(lo + 3)
+    ed.set_in_here()
+    assert ed.a_in == lo + 3
+    ed.set_in(lo)
+    sc0 = ed.seam()
+    ed.optimize()
+    assert ed.a_out - ed.a_in >= 4 and abs(ed.a_in - lo) <= 12, "Naht optimieren bleibt in der Naehe"
+    assert rl.seam_cost(ed.g, ed.a_in, ed.a_out - ed.a_in) <= rl.seam_cost(ed.g, lo, hi + 1 - lo) + 1e-9, "Optimierung wird nie schlechter"
+    ed.set_in(lo)
+    ed.set_out(hi)
+    # Anker: von Hand, automatisch
+    ed.goto(lo + 7)
+    ed.set_anchor_here()
+    assert ed.anchor == lo + 7 and ed.eff_anchor() == lo + 7 and "Anker: Frame %d" % (lo + 7) in ed.lbl_anchor.cget("text")
+    ed.set_anchor(10 ** 6)
+    assert ed.anchor == hi, "Anker bleibt im Loop"
+    ed.set_anchor(lo + 7)
+    ed.lst.selection_set(0)
+    ed._cand_anchor()
+    assert ed.anchor == ed.cands[0]["frame"], "Doppelklick auf Vorschlag setzt den Anker"
+    ed.set_anchor(lo + 7)
+    # Abspielen
+    ed.goto(ed.a_in)
+    ed.play()
+    pump(0.35)
+    assert ed.playing and ed.a_in <= ed.cur < ed.a_out, "Abspielen bleibt im Loop"
+    ed.pause()
+    assert not ed.playing
+    # Uebernehmen
+    exp_len = ed.a_out - ed.a_in
+    ed.apply()
+    assert app.clip_editor is None and not ed.win.winfo_exists(), "Fenster geschlossen"
+    assert c14.trim == (lo, exp_len) and len(c14.frames) == exp_len and c14.plan.L == exp_len, (c14.trim, len(c14.frames))
+    assert c14.ana["loop"]["mode"] == "manual" and c14.ana["loop"]["start"] == lo and c14.ana["loop"]["length"] == exp_len
+    assert c14.anchor == 7 and c14.plan.anchor == 7, "Anker relativ zum neuen Loop-Anfang"
+    assert "von Hand" in app.lbl_ana.cget("text"), app.lbl_ana.cget("text")
+    assert len(c14.ana["motion"]) == exp_len and c14.ana["hits"], "Treffer neu berechnet"
+    img_a = app.provider.frame(next(s for s in app.segs if s.kind == "clip" and s.clip == 0), 0.3, 0.0)
+    assert img_a.shape[:2] == (app.pv_size[1], app.pv_size[0]), "Vorschau benutzt den Zuschnitt"
+    # Export liest genau den zugeschnittenen Bereich
+    prov = cp.ExportProvider([types.SimpleNamespace(path=c14.path, ana=c14.ana, plan=c14.plan)], (96, 54), 0.5, {}, tmp)
+    try:
+        assert len(prov._frames(0, "cover")) == exp_len, "Export-Frames = Zuschnitt"
+    finally:
+        prov.close()
+    # Projekt: Zuschnitt und Anker bleiben erhalten
+    pj8 = os.path.join(tmp, "proj", "trim" + PROJECT_EXT)
+    assert app.save_project(path=pj8)
+    app._reset_project()
+    assert app.load_project(pj8)
+    pump(until=lambda: ready() and app.song is not None)
+    c14b = app.clips[0]
+    assert c14b.trim == (lo, exp_len) and len(c14b.frames) == exp_len and c14b.ana["loop"]["mode"] == "manual", "Zuschnitt im Projekt"
+    assert c14b.anchor == 7, "Anker im Projekt"
+    # Rueckgaengig / Wiederholen
+    app._undo_tick(force=True)
+    ed = app.open_clip_editor(c14b)
+    pump(until=lambda: ed.loaded)
+    assert (ed.a_in, ed.a_out) == (lo, lo + exp_len) and ed.anchor == lo + 7, "Editor zeigt den gespeicherten Zuschnitt"
+    ed.reset_auto()
+    assert (ed.a_in, ed.a_out - ed.a_in) == (loop0["start"], loop0["length"]) and ed.anchor is None, "'Loop automatisch'"
+    ed.apply()
+    assert c14b.trim is None and len(c14b.frames) == n_loop0 and c14b.ana["loop"]["mode"] != "manual", "zurueck auf automatisch"
+    app._undo_tick(force=True)
+    assert app.undo()
+    assert c14b.trim == (lo, exp_len) and len(c14b.frames) == exp_len and c14b.plan.L == exp_len, "Undo bringt den Zuschnitt zurueck"
+    assert app.redo()
+    assert c14b.trim is None and len(c14b.frames) == n_loop0, "Redo"
+    app.select_seg(None)
 
     # ---- 12) Updates: Release finden, Dialog, Pruefsumme, Installation anstossen (ohne echtes Netz)
     import hashlib

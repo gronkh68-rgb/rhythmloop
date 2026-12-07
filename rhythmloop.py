@@ -265,6 +265,97 @@ def analyze(path, max_frames=ANALYSIS_MAX_FRAMES):
     }
 
 
+# --------------------------------------------------------------------- Clip-Editor: Bereich von Hand
+
+def frame_steps(g):
+    """Aenderung jedes Frames gegenueber dem vorherigen (mittlere Pixelabweichung); [0] = 0. Grundlage der Frame-fuer-Frame-Anzeige."""
+    out = np.zeros(len(g), np.float32)
+    if len(g) > 1:
+        out[1:] = np.abs(g[1:] - g[:-1]).reshape(len(g) - 1, -1).mean(1)
+    return out
+
+
+def seam_score(g, start, length):
+    """Sprung am Loop-Uebergang (letztes -> erstes Frame) im Verhaeltnis zum mittleren Frame-Schritt im Loop.
+    ~1 = so glatt wie jeder andere Schritt (nahtlos), 2 und mehr = sichtbarer Sprung."""
+    seg = g[start:start + length]
+    if len(seg) < 2:
+        return 0.0
+    step = float(np.abs(seg[1:] - seg[:-1]).mean())
+    closure = float(np.abs(seg[-1] - seg[0]).mean())
+    if step < 1e-6:
+        return 0.0 if closure < 1e-6 else 99.0
+    return closure / step
+
+
+def seam_badness(score):
+    """Wie weit der Seam-Score von 'nahtlos' (= 1) entfernt ist, in beide Richtungen: ein Sprung (score > 1) ist schlecht, ein Doppelbild
+    an der Naht (score ~ 0: letztes und erstes Frame fast gleich, der Clip steht kurz still) auch. 1 = ideal."""
+    return score if score >= 1.0 else 1.0 / max(score, 0.05)
+
+
+def loop_confidence(score):
+    """Seam-Score -> Konfidenz 0..1 (wie bei 'ganzer Clip' in find_loop)."""
+    return round(float(min(1.0, max(0.0, 1.0 - (seam_badness(score) - 1.0) / 3.0))), 3)
+
+
+def analyze_region(g, start, length, fps):
+    """Treffer, Bewegung und Loop-Angaben fuer einen von Hand gewaehlten Bereich g[start:start+length] (wie `analyze`, nur ohne Suche)."""
+    n = len(g)
+    start = max(0, min(int(start), n - 1))
+    length = max(1, min(int(length), n - start))
+    hits, motion = find_hits(g[start:start + length])
+    for h in hits:
+        h["time"] = round(h["frame"] / fps, 3)
+    f = [h["frame"] for h in hits]
+    gaps = [(f[(i + 1) % len(f)] - f[i]) % length or length for i in range(len(f))] if len(f) > 1 else [length]
+    return {"loop": {"mode": "manual", "length": length, "start": start, "confidence": loop_confidence(seam_score(g, start, length)),
+                     "seconds": round(length / fps, 3)},
+            "hits": hits, "hit_gap_frames": gaps, "hit_gap_seconds": [round(x / fps, 3) for x in gaps],
+            "suggested_beats_per_loop": len(hits) if _is_even(hits, length) else 1,
+            "motion": [round(float(x), 3) for x in motion], "frames_analyzed": n}
+
+
+def seam_cost(g, start, length):
+    """Kosten eines Loop-Uebergangs fuer die Suche (kleiner = besser): Abweichung des Seam-Scores von 1 und - wenn es hinter dem Loop noch
+    ein Frame gibt - wie weit dieses natuerliche Folge-Frame vom ersten Frame abweicht (0 = der Clip laeuft dort ohnehin in den Anfang)."""
+    seg = g[start:start + length]
+    if len(seg) < 2:
+        return 99.0
+    step = float(np.abs(seg[1:] - seg[:-1]).mean())
+    cost = seam_badness(seam_score(g, start, length)) - 1.0
+    if start + length < len(g) and step > 1e-6:
+        cost += 3.0 * float(np.abs(g[start + length] - g[start]).mean()) / step
+    return cost
+
+
+def optimize_loop(g, start, length, radius=12, min_len=4):
+    """Anfang und Ende um bis zu `radius` Frames verschieben, so dass der Loop-Uebergang am glattesten ist.
+    Rueckgabe (start, laenge, score). Bei gleichem Ergebnis gewinnt die kleinere Abweichung vom Wunsch."""
+    n = len(g)
+    end0 = start + length
+    best = None
+    for s0 in range(max(0, start - radius), min(n - min_len, start + radius) + 1):
+        for e0 in range(max(s0 + min_len, end0 - radius), min(n, end0 + radius) + 1):
+            sc = seam_score(g, s0, e0 - s0)
+            key = (round(seam_cost(g, s0, e0 - s0), 4) + 0.01 * (abs(s0 - start) + abs(e0 - end0)), s0, e0)
+            if best is None or key < best[0]:
+                best = (key, s0, e0 - s0, sc)
+    return (best[1], best[2], best[3]) if best else (start, length, seam_score(g, start, length))
+
+
+def anchor_candidates(g, start, length, limit=6):
+    """Rangliste sinnvoller Ankerframes (absolute Framenummern) im Bereich: die Treffer, staerkste zuerst, plus das Frame mit der
+    groessten Aenderung, falls es kein Treffer ist. [{frame, strength (0..1), kind}]"""
+    hits, motion = find_hits(g[start:start + length])
+    out = [{"frame": start + h["frame"], "strength": float(h["strength"]), "kind": "Treffer"} for h in sorted(hits, key=lambda h: -h["strength"])]
+    if len(motion):
+        k = int(np.argmax(motion))
+        if all(o["frame"] != start + k for o in out):
+            out.append({"frame": start + k, "strength": 1.0, "kind": "größte Änderung"})
+    return out[:limit]
+
+
 # ---------------------------------------------------------------------- Audio/BPM
 
 def _spectral_flux(x, sr, hop, win, fmin=0.0, fmax=None, chunk=2048):
