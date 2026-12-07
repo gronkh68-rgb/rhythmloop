@@ -4798,32 +4798,36 @@ def selftest(app, ffmpeg_out):
     keep_segs, keep_fx = app.segs, app.track_fx
     app.segs, app.track_fx = [seg], {}
     pos15 = tt(seg.start + 1.0)
+    sz15 = (180, 320)                                                       # feste Hochkant-Groesse: unabhaengig davon, wann das Fenster sein Layout nachzieht
+    keep_pv = app.pv_size
+    app.pv_size = sz15
+    app.provider.set_size(sz15)
     shots = {}
     try:
         for fit_key, label in cp.FITS.items():
             app.s_fit.set(label)
             app._apply_seg()
             assert seg.fit == fit_key, (seg.fit, fit_key)
-            shots[fit_key] = app._render_program(pos15)
+            shots[fit_key] = app._render_program(pos15, sz15)
             shown = app.seg_fitbg_f.winfo_manager() == "pack"
             assert shown == (fit_key in cp.FIT_BG), "Hintergrund-Optionen nur bei Einpassen+Hintergrund (%s)" % fit_key
         top = lambda im: int(im[:6].max())                                       # noqa: E731
-        assert top(shots["contain"]) == 0, "Einpassen: schwarze Balken"
+        assert top(shots["contain"]) == 0, "Einpassen: schwarze Balken (Bild %s, Seg %s/%s, Spuren %s, fx %s)" % (shots["contain"].shape, seg.fit, seg.track, len(app.segs), seg.fx)
         for k in ("blur", "mirror", "tile"):
             assert top(shots[k]) > 25, "%s fuellt die Balken (%d)" % (k, top(shots[k]))
         assert top(shots["cover"]) > 25
         app.s_fit.set(cp.FITS["blur"])
         app.s_bgdim.set(100)
         app._apply_seg()
-        assert seg.bg_dim == 1.0 and top(app._render_program(pos15)) == 0, "Abdunkeln 100 %"
+        assert seg.bg_dim == 1.0 and top(app._render_program(pos15, sz15)) == 0, "Abdunkeln 100 %"
         app.s_bgdim.set(0)
         app.s_bgblur.set(0)
         app._apply_seg()
-        assert (seg.bg_dim, seg.bg_blur) == (0.0, 0.0) and top(app._render_program(pos15)) > top(shots["blur"]), "ohne Abdunkeln heller"
+        assert (seg.bg_dim, seg.bg_blur) == (0.0, 0.0) and top(app._render_program(pos15, sz15)) > top(shots["blur"]), "ohne Abdunkeln heller"
         app.s_fit.set(cp.FITS["color"])
         app.s_bgcolor.set("#ff2a55")
         app._apply_seg()
-        px = app._render_program(pos15)[2, 2]
+        px = app._render_program(pos15, sz15)[2, 2]
         assert tuple(int(v) for v in px) == (255, 42, 85) and seg.bg_color == "#ff2a55", "Hintergrundfarbe: %s" % (px,)
         assert app.fitbg_rows["color"].winfo_manager() == "pack" and app.fitbg_rows["blur"].winfo_manager() != "pack"
         # Projekt
@@ -4851,6 +4855,9 @@ def selftest(app, ffmpeg_out):
     finally:
         app.aspect_var.set(old_aspect)
         pump(0.2)
+        app.pv_size = keep_pv
+        app.provider.set_size(keep_pv)
+        app._layout_tiles()
 
     # ---- 12) Updates: Release finden, Dialog, Pruefsumme, Installation anstossen (ohne echtes Netz)
     import hashlib
