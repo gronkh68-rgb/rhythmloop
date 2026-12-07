@@ -319,12 +319,12 @@ class PreviewProvider:
         c = a.clips[seg.clip]
         ck = a.bass_clock() if a._eff_ref(c) == "bass" else None
         idx = c.plan.frame_at(cp.clip_position(t, t0, 60.0 / a.bpm, seg.restart, ck))
-        key = (seg.clip, c.gen, idx, seg.fit, W, H)
+        key = (seg.clip, c.gen, idx, seg.fit, W, H) + ((round(seg.bg_blur, 3), round(seg.bg_dim, 3), seg.bg_color) if seg.fit in cp.FIT_BG else ())
         img = self.cache.get(key)
         if img is None:
             if len(self.cache) > 400:
                 self.cache.clear()
-            img = self.cache[key] = cp.fit_frame(c.frames[idx], W, H, seg.fit)
+            img = self.cache[key] = cp.fit_frame(c.frames[idx], W, H, seg.fit, seg.bg_blur, seg.bg_dim, seg.bg_color)
         return img
 
 
@@ -545,6 +545,7 @@ class App:
         sv = lambda v="": tk.StringVar(value=v)                                # noqa: E731
         self.s_start, self.s_len, self.s_fin, self.s_fout, self.s_tbeats = nv(), nv(8.0), nv(), nv(), nv(1.0)
         self.s_fit, self.s_trans, self.s_color = sv(cp.FITS["cover"]), sv(cp.TRANSITIONS["none"]), sv("#ffffff")
+        self.s_bgblur, self.s_bgdim, self.s_bgcolor = nv(50.0), nv(35.0), sv("#000000")
         self.s_restart, self.s_box = tk.BooleanVar(value=True), tk.BooleanVar(value=False)
         self.s_audio, self.s_vol = tk.BooleanVar(value=False), nv(100.0)
         self.s_size, self.s_abeats = nv(8.0), nv(0.5)
@@ -1727,10 +1728,29 @@ class App:
         self._spin(g, self.s_len, 0.125, 100000, 0.25, width=8, cmd=self._apply_seg, fmt="%.2f").grid(row=1, column=1, padx=6)
 
         cf = self.seg_clip_f = tk.Frame(body, bg=C["raised"])
-        gc = tk.Frame(cf, bg=C["raised"])
+        gc = self.seg_gc = tk.Frame(cf, bg=C["raised"])
         gc.pack(fill="x")
         self._label(gc, "Anpassung").grid(row=0, column=0, sticky="w", pady=3)
-        self._combo(gc, self.s_fit, list(FIT_BY_LABEL), width=18, on_select=self._apply_seg).grid(row=0, column=1, padx=6, sticky="w")
+        self._combo(gc, self.s_fit, list(FIT_BY_LABEL), width=30, on_select=self._apply_seg).grid(row=0, column=1, padx=6, sticky="w")
+        gb = self.seg_fitbg_f = tk.Frame(cf, bg=C["raised"])           # Hintergrund-Optionen (nur bei Einpassen + Hintergrund)
+        self.fitbg_rows = {}
+        r = tk.Frame(gb, bg=C["raised"])
+        self._label(r, "Hintergrund weich %").pack(side="left")
+        self._spin(r, self.s_bgblur, 0, 100, 5, width=6, cmd=self._apply_seg, fmt="%.0f").pack(side="left", padx=6)
+        self.fitbg_rows["blur"] = r
+        r = tk.Frame(gb, bg=C["raised"])
+        self._label(r, "Hintergrund dunkler %").pack(side="left")
+        self._spin(r, self.s_bgdim, 0, 100, 5, width=6, cmd=self._apply_seg, fmt="%.0f").pack(side="left", padx=6)
+        self.fitbg_rows["dim"] = r
+        r = tk.Frame(gb, bg=C["raised"])
+        self._label(r, "Hintergrundfarbe").pack(side="left")
+        be = tk.Entry(r, textvariable=self.s_bgcolor, width=8, bg=C["field"], fg=C["text"], insertbackground=C["cyan"], relief="flat", highlightthickness=1,
+                      highlightbackground=C["line2"], highlightcolor=C["cyan"], font=self.f_small)
+        be.pack(side="left", padx=6)
+        be.bind("<Return>", lambda e: self._apply_seg())
+        be.bind("<FocusOut>", lambda e: self._apply_seg())
+        self._btn(r, "...", self._pick_bg_color, w=34, bg=C["raised"]).pack(side="left")
+        self.fitbg_rows["color"] = r
         self._label(gc, "Einblenden (Beats)").grid(row=1, column=0, sticky="w", pady=3)
         self._spin(gc, self.s_fin, 0, 64, 0.25, width=6, cmd=self._apply_seg, fmt="%.2f").grid(row=1, column=1, padx=6, sticky="w")
         self._label(gc, "Ausblenden (Beats)").grid(row=2, column=0, sticky="w", pady=3)
@@ -1829,6 +1849,26 @@ class App:
         acts.pack(fill="x")
         self._load_seg_ui()
 
+    def _update_fitbg_ui(self, fit):
+        """Hintergrund-Optionen nur zeigen, wenn die Anpassung einen Hintergrund hat (unscharf / gespiegelt / Kacheln / Farbe)."""
+        for w in (self.seg_fitbg_f, *self.fitbg_rows.values()):
+            w.pack_forget()
+        if fit not in cp.FIT_BG:
+            return
+        self.seg_fitbg_f.pack(fill="x", after=self.seg_gc, pady=(2, 4))
+        if fit == "color":
+            self.fitbg_rows["color"].pack(fill="x", pady=2)
+        else:
+            self.fitbg_rows["blur"].pack(fill="x", pady=2)
+            self.fitbg_rows["dim"].pack(fill="x", pady=2)
+
+    def _pick_bg_color(self):
+        from tkinter import colorchooser
+        rgb, hexv = colorchooser.askcolor(color=self.s_bgcolor.get(), title="Hintergrundfarbe")
+        if hexv:
+            self.s_bgcolor.set(hexv)
+            self._apply_seg()
+
     def _pick_color(self):
         from tkinter import colorchooser
         rgb, hexv = colorchooser.askcolor(color=self.s_color.get(), title="Textfarbe")
@@ -1867,6 +1907,10 @@ class App:
                 name = self.clips[seg.clip].name if 0 <= seg.clip < len(self.clips) else "?"
                 self.lbl_seg.configure(text="Clip-Segment: %s" % name)
                 self.s_fit.set(cp.FITS[seg.fit])
+                self.s_bgblur.set(round(seg.bg_blur * 100))
+                self.s_bgdim.set(round(seg.bg_dim * 100))
+                self.s_bgcolor.set(seg.bg_color)
+                self._update_fitbg_ui(seg.fit)
                 self.s_fin.set(seg.fade_in)
                 self.s_fout.set(seg.fade_out)
                 self.s_trans.set(cp.TRANSITIONS[seg.trans])
@@ -1919,7 +1963,14 @@ class App:
         try:
             seg.start, seg.length = num(self.s_start, 0.0, 100000.0), num(self.s_len, 0.125, 100000.0)
             if seg.kind == "clip":
+                fit_before = seg.fit
                 seg.fit = FIT_BY_LABEL.get(self.s_fit.get(), seg.fit)
+                seg.bg_blur, seg.bg_dim = num(self.s_bgblur, 0.0, 100.0) / 100.0, num(self.s_bgdim, 0.0, 100.0) / 100.0
+                bgc = self.s_bgcolor.get().strip()
+                if len(bgc) == 7 and bgc.startswith("#"):
+                    seg.bg_color = bgc
+                if seg.fit != fit_before:
+                    reload_ui = True
                 seg.fade_in, seg.fade_out = num(self.s_fin, 0.0, 64.0), num(self.s_fout, 0.0, 64.0)
                 seg.trans = TRANS_BY_LABEL.get(self.s_trans.get(), seg.trans)
                 seg.trans_beats = num(self.s_tbeats, 0.25, 64.0)
@@ -4737,6 +4788,69 @@ def selftest(app, ffmpeg_out):
     assert app.redo()
     assert c14b.trim is None and len(c14b.frames) == n_loop0, "Redo"
     app.select_seg(None)
+
+    # ---- 15) Einpassen mit Hintergrund: unscharf / gespiegelt / Kacheln / Farbe (Vorschau, Bedienung, Export)
+    old_aspect = app.aspect_var.get()
+    app.aspect_var.set("9:16")                                              # hochkant: Querformat-Clips bekommen oben/unten freie Flaeche
+    pump(0.3)
+    seg = [s for s in csegs() if s.track == 0][0]
+    app.select_seg(app.segs.index(seg))
+    keep_segs, keep_fx = app.segs, app.track_fx
+    app.segs, app.track_fx = [seg], {}
+    pos15 = tt(seg.start + 1.0)
+    shots = {}
+    try:
+        for fit_key, label in cp.FITS.items():
+            app.s_fit.set(label)
+            app._apply_seg()
+            assert seg.fit == fit_key, (seg.fit, fit_key)
+            shots[fit_key] = app._render_program(pos15)
+            shown = app.seg_fitbg_f.winfo_manager() == "pack"
+            assert shown == (fit_key in cp.FIT_BG), "Hintergrund-Optionen nur bei Einpassen+Hintergrund (%s)" % fit_key
+        top = lambda im: int(im[:6].max())                                       # noqa: E731
+        assert top(shots["contain"]) == 0, "Einpassen: schwarze Balken"
+        for k in ("blur", "mirror", "tile"):
+            assert top(shots[k]) > 25, "%s fuellt die Balken (%d)" % (k, top(shots[k]))
+        assert top(shots["cover"]) > 25
+        app.s_fit.set(cp.FITS["blur"])
+        app.s_bgdim.set(100)
+        app._apply_seg()
+        assert seg.bg_dim == 1.0 and top(app._render_program(pos15)) == 0, "Abdunkeln 100 %"
+        app.s_bgdim.set(0)
+        app.s_bgblur.set(0)
+        app._apply_seg()
+        assert (seg.bg_dim, seg.bg_blur) == (0.0, 0.0) and top(app._render_program(pos15)) > top(shots["blur"]), "ohne Abdunkeln heller"
+        app.s_fit.set(cp.FITS["color"])
+        app.s_bgcolor.set("#ff2a55")
+        app._apply_seg()
+        px = app._render_program(pos15)[2, 2]
+        assert tuple(int(v) for v in px) == (255, 42, 85) and seg.bg_color == "#ff2a55", "Hintergrundfarbe: %s" % (px,)
+        assert app.fitbg_rows["color"].winfo_manager() == "pack" and app.fitbg_rows["blur"].winfo_manager() != "pack"
+        # Projekt
+        pj9 = os.path.join(tmp, "proj", "fit" + PROJECT_EXT)
+        app.s_fit.set(cp.FITS["mirror"])
+        app.s_bgblur.set(20)
+        app._apply_seg()
+        app.segs = keep_segs
+        assert app.save_project(path=pj9)
+        want = (seg.fit, seg.bg_blur, seg.bg_dim, seg.bg_color)
+        app._reset_project()
+        assert app.load_project(pj9)
+        pump(until=lambda: ready() and app.song is not None)
+        got = [s for s in csegs() if s.fit == "mirror"]
+        assert got and (got[0].fit, got[0].bg_blur, got[0].bg_dim, got[0].bg_color) == want, "Anpassung im Projekt"
+        # Export (Hintergrund wird aus den Frames auf der Festplatte zusammengesetzt)
+        c15 = app.clips[got[0].clip]
+        clips15 = [types.SimpleNamespace(path=cc.path, ana=cc.ana, plan=cc.plan) for cc in app.clips]
+        s15 = cp.Seg.from_dict(dict(got[0].to_dict(), start=0.0, length=2.0, track=0, fx=[]))
+        out15 = os.path.join(tmp, "out", "fit_export.mp4")
+        os.makedirs(os.path.dirname(out15), exist_ok=True)
+        cp.export_project([s15], clips15, app.bpm, (180, 320), 10, out15)
+        fr15 = rl.read_frames(out15, 10, 180, 320)
+        assert int(fr15[3][:20].max()) > 25, "Export: Hintergrund statt schwarzer Balken"
+    finally:
+        app.aspect_var.set(old_aspect)
+        pump(0.2)
 
     # ---- 12) Updates: Release finden, Dialog, Pruefsumme, Installation anstossen (ohne echtes Netz)
     import hashlib

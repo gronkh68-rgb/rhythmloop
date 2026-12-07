@@ -42,6 +42,19 @@ Windows meldet beim ersten Start evtl. „Unbekannter Herausgeber“ (SmartScree
 - **Dateien ins Fenster ziehen** (Windows): Videos/GIFs → Clips, Audio → Lied, `.rlp` → Projekt öffnen.
 - **Automatische Sicherung:** alle 30 s (nur bei ungespeicherten Änderungen) nach `%APPDATA%\RhythmLoop\autosave.rlp`. Nach einem Absturz fragt das Programm beim nächsten Start, ob es wiederherstellen soll; Speichern und normales Beenden löschen die Sicherung.
 
+## Neu in 3.8: Hochkant/schmale Clips auf breiter Fläche (Hintergrund statt schwarzer Balken)
+
+Bei *Anpassung* (Segment-Bereich) gibt es neben *Füllen (zuschneiden)* und *Einpassen (schwarze Balken)* vier Möglichkeiten, die freie Fläche zu füllen:
+
+- **Einpassen + unscharfer Hintergrund:** das Bild noch einmal bildfüllend, stark weichgezeichnet und abgedunkelt dahinter (der bekannte „Blur-Hintergrund“).
+- **Einpassen + gespiegelt nebeneinander:** Kopien des Bildes links und rechts (bzw. oben und unten), jede zweite gespiegelt, so dass die Ränder nahtlos aneinander anschließen.
+- **Einpassen + Kacheln (wiederholt):** dieselben Kopien ohne Spiegelung.
+- **Einpassen + Hintergrundfarbe:** einfarbig, mit Farbwähler.
+
+*Hintergrund weich %* und *Hintergrund dunkler %* (0–100) regeln, wie stark der Hintergrund weichgezeichnet bzw. abgedunkelt wird (Standard 50 % / 35 %; bei 0 % sind gespiegelte Kopien scharf und hell). Das scharfe Bild in der Mitte bleibt immer unverändert. Gilt für Vorschau und Export identisch und ist in Projekt und Rückgängig enthalten. Bei gleichem Seitenverhältnis von Clip und Bild passiert nichts.
+
+Grenzen: Der Hintergrund wird pro Frame berechnet (beim Export einmal je Loop-Frame auf der Festplatte); bei sehr hohen Auflösungen und vielen verschiedenen Segmenten mit Hintergrund dauert der Start des Exports etwas länger. Der Blur nutzt eine schnelle Näherung (verkleinern, weichzeichnen, vergrößern), kein echter Gauß-Filter über das Vollbild.
+
 ## Neu in 3.7: Clip-Editor (Frame für Frame, zuschneiden, Ankerframe finden)
 
 *Clip bearbeiten …* (Knopf unter der Clip-Liste, Doppelklick auf einen Clip, Taste `E`, oder *Frame für Frame …* im Bereich Clip-Rhythmus) öffnet ein eigenes Fenster für **einen Clip**:

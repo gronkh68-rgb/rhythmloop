@@ -33,7 +33,9 @@ TEXT_POS = {"top": "Oben", "middle": "Mitte", "bottom": "Unten"}
 TEXT_FONT = {"bold": "Fett", "regular": "Normal", "mono": "Monospace", "impact": "Impact"}
 BLENDS = {"normal": "Normal", "add": "Addieren (Glühen)", "screen": "Aufhellen", "multiply": "Abdunkeln"}
 TRACKS = 8
-FITS = {"cover": "Füllen (zuschneiden)", "contain": "Einpassen (Balken)"}
+FITS = {"cover": "Füllen (zuschneiden)", "contain": "Einpassen (schwarze Balken)", "blur": "Einpassen + unscharfer Hintergrund",
+        "mirror": "Einpassen + gespiegelt nebeneinander", "tile": "Einpassen + Kacheln (wiederholt)", "color": "Einpassen + Hintergrundfarbe"}
+FIT_BG = ("blur", "mirror", "tile", "color")      # Einpassen, der Rest der Flaeche wird gefuellt (statt schwarzer Balken)
 CANVAS_ASPECTS = {"16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1), "4:5": (4, 5)}
 RESOLUTIONS = {"480p": 480, "720p": 720, "1080p": 1080, "1440p": 1440}   # kurze Bildseite, wie bei YouTube ("1080p" = 1920x1080)
 
@@ -53,7 +55,10 @@ class Seg:
     start: float = 0.0              # Beats
     length: float = 8.0             # Beats
     clip: int = -1                  # Index in der Clip-Bibliothek (nur kind == "clip")
-    fit: str = "cover"              # cover | contain
+    fit: str = "cover"              # cover | contain | blur | mirror | tile | color
+    bg_blur: float = 0.5            # Weichzeichnen des Hintergrunds (0..1) bei blur/mirror/tile
+    bg_dim: float = 0.35            # Abdunkeln des Hintergrunds (0..1) bei blur/mirror/tile
+    bg_color: str = "#000000"       # Hintergrundfarbe bei fit == color
     fade_in: float = 0.0            # Beats, aus Schwarz
     fade_out: float = 0.0           # Beats, nach Schwarz
     trans: str = "none"             # Uebergang zum direkt davor anschliessenden Segment
@@ -122,6 +127,10 @@ class Seg:
                 v = num(v, 1.0, 50.0, df)
             elif f.name == "volume":
                 v = num(v, 0.0, 2.0, df)
+            elif f.name in ("bg_blur", "bg_dim"):
+                v = num(v, 0.0, 1.0, df)
+            elif f.name == "bg_color":
+                v = v if isinstance(v, str) and len(v) == 7 and v.startswith("#") else df
             elif f.name == "fx":
                 v = fxm.clean_fx(v)
             elif f.name == "track":
@@ -156,14 +165,74 @@ def resize_nn(img, w, h):
     return img[ys][:, xs]
 
 
-def fit_frame(img, W, H, fit="cover"):
-    """Frame auf W x H bringen: cover = mittig zuschneiden, contain = mit schwarzen Balken (nearest, schnell)."""
+def fit_size(sw, sh, W, H):
+    """Groesse (w, h), in der ein sw x sh grosses Bild ganz in W x H passt (Einpassen)."""
+    sc = min(W / sw, H / sh)
+    return min(W, max(1, int(round(sw * sc)))), min(H, max(1, int(round(sh * sc))))
+
+
+def _blur_small(img, radius_frac):
+    """Weichzeichnen ueber eine kleine Zwischengroesse (schnell, fuer Hintergruende): radius_frac = Radius als Anteil der Bildbreite."""
+    from PIL import Image, ImageFilter
+    h, w = img.shape[:2]
+    f = 4 if w >= 256 else 1
+    small = Image.fromarray(img).resize((max(2, w // f), max(2, h // f)), Image.BILINEAR)
+    r = max(0.0, radius_frac * small.width)
+    if r > 0.2:
+        small = small.filter(ImageFilter.GaussianBlur(r))
+    return np.asarray(small.resize((w, h), Image.BICUBIC))
+
+
+def _background(img, fg, W, H, fit, blur, dim, color):
+    """Hintergrund (H, W, 3) fuer ein eingepasstes Bild: unscharf vergroessert, gespiegelt/gekachelt nebeneinander oder einfarbig."""
+    if fit == "color":
+        return np.full((H, W, 3), _rgb(color), np.uint8)
+    h, w = fg.shape[:2]
+    if fit == "blur":                                       # dasselbe Bild bildfuellend, stark weichgezeichnet
+        bg = _blur_small(fit_frame(img, W, H, "cover"), blur * 0.08)
+    else:                                                   # mirror / tile: Kopien des Bildes neben (oder ueber/unter) das Bild setzen
+        mirror = fit == "mirror"
+        if w < W:
+            n = int(math.ceil((W - w) / 2.0 / w)) + 1
+            left = [fg[:, ::-1] if (k % 2 == 1 and mirror) else fg for k in range(1, n + 1)][::-1]
+            right = [fg[:, ::-1] if (k % 2 == 1 and mirror) else fg for k in range(1, n + 1)]
+            row = np.concatenate(left + [fg] + right, axis=1)
+            x0 = n * w - (W - w) // 2              # das Original sitzt genau dort, wo spaeter das scharfe Bild eingesetzt wird
+            bg = row[:, x0:x0 + W]
+            if h < H:
+                bg = fit_frame(bg, W, H, "cover")
+        else:
+            n = int(math.ceil((H - h) / 2.0 / h)) + 1
+            up = [fg[::-1] if (k % 2 == 1 and mirror) else fg for k in range(1, n + 1)][::-1]
+            down = [fg[::-1] if (k % 2 == 1 and mirror) else fg for k in range(1, n + 1)]
+            col = np.concatenate(up + [fg] + down, axis=0)
+            y0 = n * h - (H - h) // 2
+            bg = col[y0:y0 + H]
+        if blur > 0.02:
+            bg = _blur_small(np.ascontiguousarray(bg), blur * 0.04)
+    if dim > 0:
+        bg = (bg.astype(np.float32) * (1.0 - min(1.0, dim)) + 0.5).astype(np.uint8)
+    return np.ascontiguousarray(bg)
+
+
+def fit_frame(img, W, H, fit="cover", bg_blur=0.5, bg_dim=0.35, bg_color="#000000"):
+    """Frame auf W x H bringen. cover = mittig zuschneiden, contain = mit schwarzen Balken (nearest, schnell).
+    blur / mirror / tile / color: eingepasst wie contain, die freie Flaeche wird mit einem unscharfen, gespiegelten bzw. gekachelten
+    Hintergrund oder einer Farbe gefuellt (bg_blur / bg_dim: Weichzeichnen und Abdunkeln des Hintergrunds, 0..1)."""
     sh, sw = img.shape[:2]
     if (sw, sh) == (W, H):
         return img
+    if fit in FIT_BG:
+        w, h = fit_size(sw, sh, W, H)
+        fg = img if (sw, sh) == (w, h) else resize_nn(img, w, h)
+        if (w, h) == (W, H):
+            return fg
+        out = _background(img, fg, W, H, fit, float(bg_blur), float(bg_dim), bg_color).copy()
+        y0, x0 = (H - h) // 2, (W - w) // 2
+        out[y0:y0 + h, x0:x0 + w] = fg
+        return out
     if fit == "contain":
-        sc = min(W / sw, H / sh)
-        w, h = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
+        w, h = fit_size(sw, sh, W, H)
         out = np.zeros((H, W, 3), np.uint8)
         y0, x0 = (H - h) // 2, (W - w) // 2
         out[y0:y0 + h, x0:x0 + w] = resize_nn(img, w, h)
@@ -714,20 +783,36 @@ class ExportProvider:
         self.clips, self.size, self.spb, self.clocks, self.tmp = clips, size, spb, clocks or {}, tmpdir
         self._mm = {}
 
-    def _frames(self, ci, fit):
-        key = (ci, fit)
+    def _frames(self, ci, seg_or_fit):
+        seg = seg_or_fit if isinstance(seg_or_fit, Seg) else None
+        fit = seg.fit if seg else seg_or_fit
+        bg = (round(seg.bg_blur, 3), round(seg.bg_dim, 3), seg.bg_color) if seg and fit in FIT_BG else ()
+        key = (ci, fit) + bg
         if key not in self._mm:
             c = self.clips[ci]
             a = c.ana
             s, L = a["loop"]["start"], a["loop"]["length"]
             W, H = self.size
-            self._mm[key] = rl.read_frames_file(c.path, a["fps"], W, H, self.tmp, rl.scale_filter(W, H, fit),
-                                                max_frames=s + L, start=s, count=L)
+            if fit in FIT_BG:                    # Einpassen + Hintergrund: Frames in Fuellgroesse lesen, auf der Festplatte zusammensetzen
+                w, h = fit_size(a["width"], a["height"], W, H)
+                src = rl.read_frames_file(c.path, a["fps"], w, h, self.tmp, "scale=%d:%d:flags=area" % (w, h), max_frames=s + L, start=s, count=L)
+                n = len(src)
+                out_path = os.path.join(self.tmp, "b%d.raw" % abs(hash(key)))
+                try:
+                    with open(out_path, "wb") as fh:
+                        for i in range(n):
+                            fh.write(np.ascontiguousarray(fit_frame(src[i], W, H, fit, *(bg or (0.5, 0.35, "#000000")))).tobytes())
+                finally:
+                    src.close()
+                self._mm[key] = rl.RawFrames(out_path, n, H, W)
+            else:
+                self._mm[key] = rl.read_frames_file(c.path, a["fps"], W, H, self.tmp, rl.scale_filter(W, H, fit),
+                                                    max_frames=s + L, start=s, count=L)
         return self._mm[key]
 
     def frame(self, seg, t, t0):
         c = self.clips[seg.clip]
-        fr = self._frames(seg.clip, seg.fit)
+        fr = self._frames(seg.clip, seg)
         u = clip_position(t, t0, self.spb, seg.restart, self.clocks.get(seg.clip))
         return fr[min(c.plan.frame_at(u), len(fr) - 1)]
 
