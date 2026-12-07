@@ -226,13 +226,13 @@ class TestScript(unittest.TestCase):
         src = os.path.join(work, "neu", "RhythmLoop")
         os.makedirs(os.path.join(app, "_internal")), os.makedirs(os.path.join(src, "_internal"))
         for p, c in ((os.path.join(app, "RhythmLoop.exe"), "alt"), (os.path.join(app, "_internal", "a.dll"), "alt"), (os.path.join(app, "nutzer.txt"), "bleibt"),
-                     (os.path.join(src, "RhythmLoop.exe"), "neu"), (os.path.join(src, "_internal", "a.dll"), "neu"), (os.path.join(src, "_internal", "b.dll"), "neu")):
+                     (os.path.join(src, "RhythmLoop.exe"), "neu-und-laenger"), (os.path.join(src, "_internal", "a.dll"), "neu-und-laenger"), (os.path.join(src, "_internal", "b.dll"), "neu")):
             open(p, "w").write(c)
         cmd = os.path.join(base, "u.cmd")
         log = os.path.join(base, "u.log")
         open(cmd, "w", newline="").write(up.script_text(app, src, work, 999999, restart=False, log=log))
         r = subprocess.run(["cmd.exe", "/c", cmd], capture_output=True, timeout=120)
-        self.assertEqual(open(os.path.join(app, "RhythmLoop.exe")).read(), "neu", open(log).read() if os.path.exists(log) else r.stderr)
+        self.assertEqual(open(os.path.join(app, "RhythmLoop.exe")).read(), "neu-und-laenger", open(log).read() if os.path.exists(log) else r.stderr)     # andere Groesse: robocopy ueberspringt gleich grosse Dateien mit fast gleicher Zeit
         self.assertEqual(open(os.path.join(app, "_internal", "b.dll")).read(), "neu")
         self.assertEqual(open(os.path.join(app, "nutzer.txt")).read(), "bleibt")
         self.assertFalse(os.path.exists(work), "Arbeitsordner muss aufgeraeumt sein")
