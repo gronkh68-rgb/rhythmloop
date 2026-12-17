@@ -443,10 +443,7 @@ class TestGui(unittest.TestCase):
         import gui
         self.assertEqual(gui.fmt_time(75.5), "01:15.50")
         self.assertEqual(gui.mix("#000000", "#ffffff", 0.5), "#7f7f7f")
-        fr = np.full((4, 4, 3), 200, np.uint8)
-        self.assertEqual(gui.tint(fr, "vis").tolist(), fr.tolist())
-        self.assertEqual(gui.tint(fr, "thermal").shape, (4, 4, 3))
-        self.assertEqual(int(gui.tint(fr, "audio")[0, 0, 0]), 0)    # Audio-Modus: kein Rotanteil
+        self.assertFalse(hasattr(gui, "tint"), "Farbfilter (Scan-Modi) der Vorschau gibt es nicht mehr")
         self.assertEqual(len(gui.wav_header(100)), 44)
 
     @unittest.skipUnless(os.environ.get("DISPLAY") or sys.platform in ("win32", "darwin"), "kein Display")

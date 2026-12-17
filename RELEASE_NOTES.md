@@ -1,5 +1,11 @@
 Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei. Wer 3.6.1 oder neuer hat: *Updates* im Kopf des Fensters.
 
+**Neu in 3.9 - Design, Clip-Infos, Quellenverzeichnis, e621-Suche**
+- Aufgeräumte, flache Oberfläche ohne Deko-Funktionen (Farbfilter/Scan-Modus entfernt); rechte Spalte mit Reitern.
+- Beim Hinzufügen eines Clips fragt ein Fenster nach Name und Künstler (abschaltbar, überspringbar).
+- Optionales **Quellenverzeichnis** am Videoende: Vorschaubild, Name, „von Künstler“, ca. 6 pro Seite.
+- **e621-Suche** im Programm (Standard: nur Safe): Treffer anklicken, laden, direkt mit Künstler und Link einfügen.
+
 **Neu in 3.8 - Hochkant/schmale Clips ohne schwarze Balken**
 - Bei *Anpassung* neu: **Einpassen + unscharfer Hintergrund**, **gespiegelt nebeneinander**, **Kacheln (wiederholt)** und **Hintergrundfarbe**.
 - *Hintergrund weich %* und *Hintergrund dunkler %* regeln den Look; das scharfe Bild in der Mitte bleibt unverändert.

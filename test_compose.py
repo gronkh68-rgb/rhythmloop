@@ -303,6 +303,25 @@ class TestExport(unittest.TestCase):
         self.assertGreater(white(fr[2][110:170, 20:110]), 30)                   # Text links unten (tx=0.2, ty=0.8)
         self.assertEqual(white(fr[2][110:170, 200:300]), 0)
 
+    def test_export_mit_quellenverzeichnis(self):
+        """Das Quellenverzeichnis haengt als eigene Seiten hinter dem letzten Segment (Dauer + Seiten, Inhalt sichtbar)."""
+        segs = [cp.Seg(start=0, length=2, clip=0)]
+        entries = [{"clip": 0, "title": "Rotes Ding", "artist": "Ada", "source": ""},
+                   {"clip": 1, "title": "Blaues Ding", "artist": "Bob", "source": ""}]
+        out = os.path.join(self.d, "q.mp4")
+        spec = {"entries": entries, "settings": {"per_page": 1, "page_seconds": 2.0, "thumbs": True}}
+        cp.export_project(segs, self.clips, 120.0, (320, 180), 10, out, credits=spec)
+        fr = self.frames(out)
+        self.assertEqual(len(fr), 10 + 2 * 20)                                  # 1 s Video + 2 Seiten a 2 s
+        self.assertGreater(fr[5, 90, 160, 0], 200)                              # Video: rot
+        page1, page2 = fr[10 + 10], fr[10 + 30]                                 # Mitte der Seiten (voll eingeblendet)
+        for page, rgb in ((page1, 0), (page2, 2)):
+            self.assertGreater(int((page[..., rgb] > 200).sum()), 300)          # Vorschaubild in Clip-Farbe
+            self.assertGreater(int(((page > 200).all(axis=2)).sum()), 30)       # weisser Titeltext
+        out2 = os.path.join(self.d, "q2.mp4")
+        cp.export_project(segs, self.clips, 120.0, (320, 180), 10, out2, credits={"entries": [], "settings": {}})
+        self.assertEqual(len(self.frames(out2)), 10)                            # ohne Eintraege: nichts angehaengt
+
     def test_export_leaves_no_temp_files_behind(self):
         """Regression (Windows): Zwischendateien duerfen nach dem Export nicht liegenbleiben."""
         before = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("rl_export_")}

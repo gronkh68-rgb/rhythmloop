@@ -22,6 +22,7 @@ from dataclasses import dataclass, asdict, fields, field
 
 import numpy as np
 
+import credits as crd
 import effects as fxm
 import rhythmloop as rl
 
@@ -452,13 +453,14 @@ class Composer:
     der Effekte), bar_beats = Beats pro Takt (Ausloeser "Jeder Takt").
     """
 
-    def __init__(self, segs, bpm, size, provider, fade=0.0, onsets=None, bar_beats=4.0, track_fx=None):
+    def __init__(self, segs, bpm, size, provider, fade=0.0, onsets=None, bar_beats=4.0, track_fx=None, credits=None):
         self.spb = 60.0 / bpm
         self.W, self.H = size
         self.provider = provider
         self.fade = float(fade)                 # Ein-/Ausblenden des ganzen Videos in Sekunden
         self.onsets = sorted(onsets or [])
         self.bar_beats = max(1e-6, float(bar_beats))
+        self.credits = credits if credits is not None and credits.n_pages else None      # Quellenverzeichnis nach dem letzten Segment
         self.track_fx = {k: fxm.clean_fx(v) for k, v in (track_fx or {}).items() if v}      # {Spur (0..): Effekte, "master": Effekte}
         self.vsegs = sorted((s for s in segs if s.kind == "clip" and s.length > 0 and s.clip >= 0), key=lambda s: (s.track, s.start))
         self.tsegs = [s for s in segs if s.kind == "text" and s.text.strip() and s.length > 0]
@@ -478,8 +480,12 @@ class Composer:
     def end_beats(self):
         return max([s.end for s in self.vsegs] + [s.end for s in self.tsegs] + [0.0])
 
-    def duration(self):
+    def video_duration(self):
+        """Dauer bis zum letzten Segment (ohne Quellenverzeichnis)."""
         return self.end_beats() * self.spb
+
+    def duration(self):
+        return self.video_duration() + (self.credits.duration if self.credits else 0.0)
 
     def black(self):
         return np.zeros((self.H, self.W, 3), np.uint8)
@@ -649,13 +655,18 @@ class Composer:
     def render(self, t):
         """Bild bei Zeit t (Sekunden), (H, W, 3) uint8."""
         b = t / self.spb
-        frame = self._apply_track_fx(self._video(t, b), 0, t, b)
-        for tr in sorted(k for k in set(self.tracks) | {k for k in self.track_fx if isinstance(k, int)} if k > 0):
-            frame = self._overlay(frame, tr, t, b)
-        for s in self.tsegs:
-            if s.start <= b < s.end:
-                frame = self._text(frame, s, t, b)
-        frame = self._apply_track_fx(frame, "master", t, b)
+        vend = self.video_duration()
+        cf = self.credits.frame(t - vend) if self.credits is not None and t >= vend else None
+        if cf is not None:                      # Quellenverzeichnis: eigene Seiten statt Video
+            frame = cf
+        else:
+            frame = self._apply_track_fx(self._video(t, b), 0, t, b)
+            for tr in sorted(k for k in set(self.tracks) | {k for k in self.track_fx if isinstance(k, int)} if k > 0):
+                frame = self._overlay(frame, tr, t, b)
+            for s in self.tsegs:
+                if s.start <= b < s.end:
+                    frame = self._text(frame, s, t, b)
+            frame = self._apply_track_fx(frame, "master", t, b)
         if self.fade > 0:
             total = self.duration()
             f = min(1.0, t / self.fade, max(0.0, (total - t) / self.fade))
@@ -816,6 +827,15 @@ class ExportProvider:
         u = clip_position(t, t0, self.spb, seg.restart, self.clocks.get(seg.clip))
         return fr[min(c.plan.frame_at(u), len(fr) - 1)]
 
+    def thumb(self, ci):
+        """Ein Bild des Clips (am Anker-Frame, hoechstens 640 px breit) fuer das Quellenverzeichnis."""
+        c = self.clips[ci]
+        a = c.ana
+        w, h, vf = rl._target(a["width"], a["height"], 640, "orig", "cover")
+        idx = a["loop"]["start"] + (c.plan.anchor if getattr(c, "plan", None) is not None else 0)
+        fr = rl.read_frames(c.path, a["fps"], w, h, max_frames=idx + 1, vf_scale=vf)
+        return fr[min(len(fr) - 1, idx)]
+
     def source(self, seg):
         """(ClipPlan, BassClock oder None) des Clips - fuer Effekte, die an Treffer/Anker-Frame haengen."""
         c = self.clips[seg.clip] if 0 <= seg.clip < len(self.clips) else None
@@ -829,7 +849,7 @@ class ExportProvider:
 
 
 def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.0, clocks=None, fade=0.0,
-                   until_song=False, progress=None, song_volume=1.0, onsets=None, bar_beats=4.0, track_fx=None):
+                   until_song=False, progress=None, song_volume=1.0, onsets=None, bar_beats=4.0, track_fx=None, credits=None):
     """Gesamtes Projekt als EIN Video (MP4 oder GIF) schreiben.
 
     clips: Objekte mit .path, .ana, .plan (ClipPlan); clocks: {clip_index: BassClock} fuer Bass-Bezug.
@@ -841,7 +861,8 @@ def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.
     with tempfile.TemporaryDirectory(prefix="rl_export_", ignore_cleanup_errors=True) as tmp:
         provider = ExportProvider(clips, size, spb, clocks, tmp)
         try:
-            comp = Composer(segs, bpm, size, provider, fade, onsets, bar_beats, track_fx)
+            cr = crd.Credits(credits["entries"], size, credits.get("settings"), provider.thumb) if credits and credits.get("entries") else None
+            comp = Composer(segs, bpm, size, provider, fade, onsets, bar_beats, track_fx, cr)
             dur = comp.duration()
             if until_song and audio:
                 dur = max(dur, rl.audio_duration(audio) - audio_offset)

@@ -42,6 +42,13 @@ Windows meldet beim ersten Start evtl. „Unbekannter Herausgeber“ (SmartScree
 - **Dateien ins Fenster ziehen** (Windows): Videos/GIFs → Clips, Audio → Lied, `.rlp` → Projekt öffnen.
 - **Automatische Sicherung:** alle 30 s (nur bei ungespeicherten Änderungen) nach `%APPDATA%\RhythmLoop\autosave.rlp`. Nach einem Absturz fragt das Programm beim nächsten Start, ob es wiederherstellen soll; Speichern und normales Beenden löschen die Sicherung.
 
+## Neu in 3.9: Aufgeräumtes Design, Clip-Infos, Quellenverzeichnis, e621-Suche
+
+- **Design:** ruhigere, flache Oberfläche; die Deko-Funktionen (Farbfilter „Scan-Modus“, Eckklammern, HUD) sind weg. Rechte Spalte als Reiter *Segment · Effekte · Clip · Ausgabe*.
+- **Clip-Infos:** beim Hinzufügen fragt ein Fenster nach *Name* und *Künstler/Autor* (optional Quelle/Link). *Überspringen* / *Alle überspringen* möglich, abschaltbar; später über *Name / Künstler …* änderbar. Wird im Projekt gespeichert.
+- **Quellenverzeichnis:** *Ausgabe → Quellenverzeichnis* hängt am Ende des Videos Seiten an: Vorschaubild, Clip-Name und darunter „von Künstler“, standardmäßig 6 pro Seite (1–12), Sekunden pro Seite, Überschrift, optional Link und Clips ohne Künstler. Jeder Clip erscheint einmal (Reihenfolge des ersten Auftritts); pro Clip abschaltbar. Vorschau, Zeitleiste („QUELLEN“-Block) und Export zeigen dasselbe.
+- **e621-Suche (Kopfzeile):** Tags, Freigabe (Standard *Nur Safe*), Dateityp, max. Dauer, Sortierung; Vorschaubilder anklicken, *Auswahl laden und einfügen* lädt in den Speicherordner und legt die Clips mit Künstler und Beitrags-Link an. Es gilt das Limit von 1 Anfrage pro Sekunde, der User-Agent ist `RhythmLoop/<Version>` (optional mit deinem e621-Benutzernamen). Login/API-Key (optional) bleiben nur im Speicher der Sitzung. Die Funktion ist nur mit Ersatz-Server getestet, nicht gegen das echte e621; beachte dessen Nutzungsregeln. Die Web-Version kann das nicht (kein Netzzugriff).
+
 ## Neu in 3.8: Hochkant/schmale Clips auf breiter Fläche (Hintergrund statt schwarzer Balken)
 
 Bei *Anpassung* (Segment-Bereich) gibt es neben *Füllen (zuschneiden)* und *Einpassen (schwarze Balken)* vier Möglichkeiten, die freie Fläche zu füllen:

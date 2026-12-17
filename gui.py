@@ -24,17 +24,20 @@ import numpy as np
 
 import autocut as ac
 import clipedit
+import clipinfo
 import compose as cp
+import credits as crd
+import e621ui
 import dnd
 import effects as fxm
 import rhythmloop as rl
 import updater
 from version import __version__ as VERSION
 
-# ----------------------------------------------------------------- Designsystem "DEUKRO Cyber"
-C = dict(bg="#05060b", panel="#0b0d14", raised="#10131c", field="#0b0e16", line="#2a2d12", line2="#3a3d18",
-         accent="#fcee09", on_accent="#000000", cyan="#00f0ff", green="#2dffb3", red="#ff2a55",
-         text="#e8f9ff", dim="#7a8a96")
+# ----------------------------------------------------------------- Design: ruhig, dunkel, ein Akzent (Cyan)
+C = dict(bg="#0a0e14", panel="#0f151e", raised="#121a25", field="#0b1118", line="#1c2734", line2="#2b3a4d",
+         btn="#182333", btn_hover="#213148", accent="#00cfff", on_accent="#02131b", cyan="#45c4e6", green="#39ff14",
+         red="#ff5370", warn="#ff9f1c", text="#e6edf3", dim="#8493a6")
 TAB = " "
 RATE = 44100
 PREVIEW_W = 480            # Breite, in der die Vorschau-Frames einmal gelesen werden
@@ -94,18 +97,6 @@ def mix(c1, c2, t):
     a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
     b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
     return "#%02x%02x%02x" % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
-
-
-def tint(frame, mode):
-    """Scan-Modi der Vorschau (veraendern nur die Anzeige, nicht den Export)."""
-    if mode == "vis":
-        return frame
-    g = frame.astype(np.float32).mean(2) / 255.0
-    if mode == "thermal":
-        out = np.stack([np.clip(g * 3, 0, 1), np.clip(g * 3 - 1, 0, 1), np.clip(g * 3 - 2, 0, 1) * 0.5], 2)
-    else:  # audio
-        out = np.stack([g * 0.0, g * 0.9, g], 2)
-    return (out * 255).astype(np.uint8)
 
 
 def wav_header(n):
@@ -184,7 +175,7 @@ class Audio:
 
 # ------------------------------------------------------------------------------ Widgets
 class CutButton(tk.Canvas):
-    """Knopf mit abgeschnittenen Ecken (links oben, rechts unten) wie im Designsystem."""
+    """Flacher Knopf mit leicht abgerundeten Ecken (Name aus Altlast)."""
 
     def __init__(self, master, text, command, font, w=None, h=30, primary=False, bg=None):
         w = w or (font.measure(text) + 28)
@@ -214,21 +205,26 @@ class CutButton(tk.Canvas):
     def set_active(self, on):
         self._set(active=on)
 
+    def _round(self, x0, y0, x1, y1, r, **kw):
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+        return self.create_polygon(pts, smooth=True, **kw)
+
     def _draw(self):
         self.delete("all")
-        k, w, h = 7, self.w, self.h
+        w, h = self.w, self.h
         if not self.enabled:
-            fill, edge, fg = C["field"], C["line"], mix(C["dim"], C["bg"], 0.4)
-        elif self.active:
-            fill, edge, fg = C["cyan"], C["cyan"], C["on_accent"]
-        elif self.hover:
-            fill, edge, fg = (C["text"], C["text"], C["on_accent"]) if self.primary else (C["accent"], C["accent"], C["on_accent"])
+            fill, edge, fg = C["field"], C["line"], mix(C["dim"], C["bg"], 0.5)
         elif self.primary:
-            fill, edge, fg = C["accent"], C["accent"], C["on_accent"]
+            fill = mix(C["accent"], "#ffffff", 0.82) if self.hover else C["accent"]
+            edge, fg = fill, C["on_accent"]
+        elif self.active:
+            fill, edge, fg = mix(C["accent"], C["raised"], 0.22), C["accent"], C["accent"]
+        elif self.hover:
+            fill, edge, fg = C["btn_hover"], C["line2"], C["text"]
         else:
-            fill, edge, fg = C["field"], C["line2"], C["text"]
-        self.create_polygon(k, 0, w, 0, w, h - k, w - k, h, 0, h, 0, k, fill=fill, outline=edge)
-        self.create_text(w / 2, h / 2, text=self.text.upper(), fill=fg, font=self.f)
+            fill, edge, fg = C["btn"], C["line"], C["text"]
+        self._round(1, 1, w - 1, h - 1, 6, fill=fill, outline=edge)
+        self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=self.f)
 
 
 class ScrollFrame(tk.Frame):
@@ -276,6 +272,7 @@ class Clip:
         self.shift = 0.0
         self.ref = "grid"           # "grid" = BPM-Raster, "bass" = Bass-Hits des Liedes
         self.auto_mode = "balanced"  # Ziel der Automatik: balanced / bar / hits / tempo
+        self.title, self.artist, self.source, self.credit = "", "", "", True      # Anzeigename, Kuenstler/Autor, Quelle (Link), im Quellenverzeichnis nennen
         self.trim = None            # von Hand zugeschnittener Loop-Bereich (Anfang, Laenge in Frames) oder None = automatisch erkannt
         self.auto_ana = None        # Analyse mit dem automatisch erkannten Loop (Grundlage fuer 'Loop automatisch' im Clip-Editor)
         self.plan = None
@@ -285,6 +282,11 @@ class Clip:
     @property
     def ready(self):
         return self.frames is not None and self.plan is not None
+
+    @property
+    def label(self):
+        """Name fuer die Anzeige: eigener Titel, sonst der Dateiname."""
+        return self.title or self.name
 
     def rebuild(self):
         if self.ana is None or self.frames is None:
@@ -514,9 +516,14 @@ class App:
         self.fps_var = tk.StringVar(value="30")
         self.view_var = tk.StringVar(value="Programm")
         self.fade_var = tk.DoubleVar(value=0.0)
-        self.scan_var = tk.StringVar(value="vis")
+        self.credits = dict(crd.DEFAULTS)           # Quellenverzeichnis am Videoende (Projekt-Einstellung)
+        self._cr_cache = None
+        self.cr_on, self.cr_thumbs, self.cr_links, self.cr_unknown = (tk.BooleanVar(value=False) for _ in range(4))
+        self.cr_title, self.cr_per, self.cr_secs = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self._cr_set(self.credits)
         self.dens_var = tk.StringVar(value="Beat")
         self.magnet_var = tk.BooleanVar(value=True)
+        self.ask_clip_info = tk.BooleanVar(value=bool(self._settings.get("ask_clip_info", True)))
         self.o_bpl, self.o_anchor = tk.IntVar(value=1), tk.IntVar(value=0)
         self.o_shift = tk.DoubleVar(value=0.0)
         self.band_var = tk.StringVar(value="Auto")
@@ -528,6 +535,8 @@ class App:
 
         self.segs, self.sel_seg, self._drag = [], None, None   # Zeitleiste: Segmente (Clips + Text), Auswahl, Ziehen
         self.clip_editor = None
+        self.e621_client_fn = None                  # Tests: eigener Client statt Netz
+        self.clip_info_fn = self.clip_info_dialog                  # (in Tests ersetzbar)
         self.sel_objs = []                  # Mehrfachauswahl (Seg-Objekte); sel_seg = Hauptauswahl (Index)
         self.n_tracks, self.active_track = 1, 0       # sichtbare Videospuren (1..4), Spur fuer neue Clips
         self.loop_a, self.loop_b = None, None         # Schleifenbereich A-B in Beats
@@ -561,7 +570,6 @@ class App:
         self.aspect_var.trace_add("write", lambda *a: self._on_canvas())
         self.res_var.trace_add("write", lambda *a: self._on_canvas())
         self.fps_var.trace_add("write", lambda *a: self._on_canvas())
-        self.scan_var.trace_add("write", lambda *a: self._refresh_preview(force=True))
         self.dens_var.trace_add("write", lambda *a: self._redraw_tl())
         self.sens_var.trace_add("write", lambda *a: self._on_sens())
         self.band_var.trace_add("write", lambda *a: self._reanalyze_song())
@@ -582,20 +590,20 @@ class App:
     def _init_fonts(self):
         fams = set(tkfont.families(self.root))
         pick = lambda cands, d: next((c for c in cands if c in fams), d)
-        ui, mono = pick(["Bahnschrift SemiBold", "Bahnschrift", "Rajdhani", "Segoe UI Semibold", "Segoe UI"], "TkDefaultFont"), \
-            pick(["Consolas", "Share Tech Mono", "DejaVu Sans Mono", "Courier New"], "TkFixedFont")
-        disp = pick(["Orbitron", "Bahnschrift", "Segoe UI Black", "Segoe UI"], ui)
-        self.f_ui = tkfont.Font(family=ui, size=9, weight="bold")
-        self.f_head = tkfont.Font(family=ui, size=11, weight="bold")
+        ui = pick(["Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", "DejaVu Sans"], "TkDefaultFont")
+        semi = pick(["Segoe UI Semibold", "Segoe UI Variable Display Semib", ui], ui)
+        mono = pick(["Cascadia Mono", "Consolas", "DejaVu Sans Mono", "Courier New"], "TkFixedFont")
+        self.f_ui = tkfont.Font(family=semi, size=9, weight="normal" if semi != ui else "bold")
+        self.f_head = tkfont.Font(family=semi, size=10, weight="normal" if semi != ui else "bold")
         self.f_mono = tkfont.Font(family=mono, size=10)
-        self.f_small = tkfont.Font(family=mono, size=9)
-        self.f_logo = tkfont.Font(family=disp, size=13, weight="bold")
+        self.f_small = tkfont.Font(family=ui, size=9)
+        self.f_logo = tkfont.Font(family=semi, size=14, weight="normal" if semi != ui else "bold")
 
     def _init_style(self):
         st = ttk.Style(self.root)
         st.theme_use("clam")
         st.configure("TCombobox", fieldbackground=C["field"], background=C["panel"], foreground=C["text"],
-                     arrowcolor=C["cyan"], bordercolor=C["line2"], lightcolor=C["field"], darkcolor=C["field"],
+                     arrowcolor=C["dim"], bordercolor=C["line2"], lightcolor=C["field"], darkcolor=C["field"],
                      selectbackground=C["field"], selectforeground=C["text"])
         st.map("TCombobox", fieldbackground=[("readonly", C["field"])], foreground=[("readonly", C["text"])],
                bordercolor=[("focus", C["cyan"])])
@@ -603,7 +611,7 @@ class App:
                      arrowcolor=C["cyan"], lightcolor=C["line2"], darkcolor=C["line2"])
         st.configure("Horizontal.TScale", background=C["cyan"], troughcolor=C["field"], bordercolor=C["line2"],
                      lightcolor=C["cyan"], darkcolor=C["cyan"], focuscolor=C["cyan"])
-        st.map("Horizontal.TScale", background=[("active", C["accent"])])
+        st.map("Horizontal.TScale", background=[("active", C["text"])])
         st.configure("Horizontal.TProgressbar", background=C["accent"], troughcolor=C["field"], bordercolor=C["line2"])
         self.root.option_add("*TCombobox*Listbox.background", C["field"])
         self.root.option_add("*TCombobox*Listbox.foreground", C["text"])
@@ -611,12 +619,11 @@ class App:
         self.root.option_add("*TCombobox*Listbox.selectForeground", C["on_accent"])
 
     def _panel(self, parent, title, edge=None):
-        edge = edge or C["accent"]
+        """Karte mit feinem Rand und Titel (Nummern und Zierrat aus alten Titeln werden entfernt; `edge` bleibt aus Kompatibilitaet)."""
         outer = tk.Frame(parent, bg=C["raised"], highlightthickness=1, highlightbackground=C["line"])
-        tk.Frame(outer, bg=edge, width=4).pack(side="left", fill="y")
         inner = tk.Frame(outer, bg=C["raised"])
-        inner.pack(side="left", fill="both", expand=True, padx=10, pady=8)
-        tk.Label(inner, text="// " + title.upper(), fg=edge, bg=C["raised"], font=self.f_head).pack(anchor="w", pady=(0, 6))
+        inner.pack(fill="both", expand=True, padx=12, pady=(9, 10))
+        tk.Label(inner, text=re.sub(r"^(//\s*)?\d+\s+", "", title), fg=C["text"], bg=C["raised"], font=self.f_head).pack(anchor="w", pady=(0, 7))
         return outer, inner
 
     def _label(self, parent, text, dim=True, **kw):
@@ -651,30 +658,32 @@ class App:
         r = self.root
         r.columnconfigure(1, weight=1)
         r.rowconfigure(1, weight=1)
-        # ---- Kopfzeile
+        # ---- Kopfzeile: Name, Datei | Bearbeiten | Hilfsmittel, rechts Export
         top = tk.Frame(r, bg=C["bg"])
-        top.grid(row=0, column=0, columnspan=3, sticky="ew", padx=14, pady=(12, 6))
-        logo = tk.Canvas(top, width=190, height=34, bg=C["bg"], highlightthickness=0)
-        logo.create_polygon(0, 0, 190, 0, 176, 34, 0, 34, fill=C["accent"], outline=C["accent"])
-        logo.create_text(14, 17, text="RHYTHMLOOP", anchor="w", fill=C["on_accent"], font=self.f_logo)
-        logo.pack(side="left")
-        tk.Label(top, text=" BD // EDITOR  v%s " % VERSION, fg=C["cyan"], bg=C["bg"], font=self.f_ui, highlightthickness=1,
-                 highlightbackground=C["cyan"]).pack(side="left", padx=14)
+        top.grid(row=0, column=0, columnspan=3, sticky="ew", padx=16, pady=(12, 8))
+        tk.Label(top, text="RhythmLoop", fg=C["text"], bg=C["bg"], font=self.f_logo).pack(side="left")
+        tk.Label(top, text="v%s" % VERSION, fg=C["dim"], bg=C["bg"], font=self.f_small).pack(side="left", padx=(8, 14), pady=(4, 0))
+        sep = lambda: tk.Frame(top, bg=C["line2"], width=1, height=22).pack(side="left", padx=12)        # noqa: E731
         self.btn_song = self._btn(top, "Lied laden", self.load_song_dialog, bg=C["bg"])
         self.btn_clips = self._btn(top, "Clips hinzufügen", self.add_clips_dialog, bg=C["bg"])
-        self.btn_open = self._btn(top, "Projekt öffnen", self.open_project_dialog, bg=C["bg"])
+        self.btn_e621 = self._btn(top, "e621-Suche", self.open_e621, bg=C["bg"])
+        self.btn_song.pack(side="left", padx=(0, 6))
+        self.btn_clips.pack(side="left", padx=(0, 6))
+        self.btn_e621.pack(side="left", padx=(0, 6))
+        sep()
+        self.btn_open = self._btn(top, "Öffnen", self.open_project_dialog, bg=C["bg"])
         self.btn_save = self._btn(top, "Speichern", self.save_project, bg=C["bg"])
-        self.btn_song.pack(side="left", padx=(10, 6))
-        self.btn_clips.pack(side="left", padx=6)
-        self.btn_open.pack(side="left", padx=(22, 6))
-        self.btn_save.pack(side="left", padx=6)
+        self.btn_open.pack(side="left", padx=(0, 6))
+        self.btn_save.pack(side="left", padx=(0, 6))
+        sep()
         self.btn_undo = self._btn(top, "Rückgängig", self.undo, bg=C["bg"])
         self.btn_redo = self._btn(top, "Wiederholen", self.redo, bg=C["bg"])
-        self.btn_undo.pack(side="left", padx=(22, 6))
-        self.btn_redo.pack(side="left", padx=6)
+        self.btn_undo.pack(side="left", padx=(0, 6))
+        self.btn_redo.pack(side="left", padx=(0, 6))
+        sep()
         self.btn_update = self._btn(top, "Updates", lambda: self.check_updates(manual=True), bg=C["bg"])
-        self.btn_update.pack(side="left", padx=(22, 6))
-        self.btn_export = self._btn(top, "Exportieren ...", self.export_dialog, primary=True, bg=C["bg"])
+        self.btn_update.pack(side="left")
+        self.btn_export = self._btn(top, "Exportieren", self.export_dialog, primary=True, bg=C["bg"], w=116)
         self.btn_export.pack(side="right")
         self.rec = tk.Label(top, text="", fg=C["red"], bg=C["bg"], font=self.f_ui)
         self.rec.pack(side="right", padx=14)
@@ -731,7 +740,9 @@ class App:
         rowb.pack(fill="x", pady=(6, 0))
         self._btn(rowb, "Clip entfernen", self.remove_clip, w=118, bg=C["raised"]).pack(side="left")
         self._btn(rowb, "Nochmal einsetzen", self.add_selected_to_timeline, w=140, bg=C["raised"]).pack(side="left", padx=(6, 0))
-        self._btn(f, "Clip bearbeiten: Frame für Frame, zuschneiden, Anker ... (E)", self.open_clip_editor, w=360, bg=C["raised"]).pack(anchor="w", pady=(6, 0))
+        self._btn(f, "Name / Künstler …", self.edit_clip_info, w=150, bg=C["raised"]).pack(anchor="w", pady=(6, 0))
+        self._btn(f, "Clip bearbeiten …  (E)", self.open_clip_editor, w=170, bg=C["raised"]).pack(anchor="w", pady=(6, 0))
+        self._check(f, "Beim Hinzufügen nach Name und Künstler fragen", self.ask_clip_info, self._save_ask_info).pack(fill="x", pady=(8, 0))
         self.lst.bind("<Double-Button-1>", lambda e: self.root.after(10, self.open_clip_editor))
         self._label(f, "Liste = alle geladenen Clips (×N = so oft in der Zeitleiste). Ein Clip darf beliebig oft in der Zeitleiste liegen.", wraplength=270).pack(fill="x", pady=(6, 0))
 
@@ -807,16 +818,25 @@ class App:
         self.tl.bind("<Button-4>", lambda e: self._tl_zoom(e.x, 1 / 1.25))
         self.tl.bind("<Button-5>", lambda e: self._tl_zoom(e.x, 1.25))
         self.tl.bind("<Shift-MouseWheel>", self._tl_wheel_pan)
-        tk.Label(mid, text="Segment ziehen = verschieben/umsortieren, Kanten = Länge  ·  Klick leer = scrubben  ·  "
-                           "Leertaste Play  ·  S teilen  ·  Entf löschen (Umschalt: Lücke schließen)  ·  Strg+Z  ·  "
-                           "Strg+Klick/Rahmen = mehrere  ·  Umschalt+Ziehen = Schleife A-B  ·  I/O/L",
+        tk.Label(mid, text="Ziehen = verschieben · Kanten = Länge · Strg+Klick = mehrere · Umschalt+Ziehen = Schleife · Leertaste = Play · S = teilen · Entf = löschen",
                  fg=C["dim"], bg=C["bg"], font=self.f_small, anchor="w").grid(row=5, column=0, sticky="ew", pady=(4, 0))
 
-        # ---- rechts: Optionen
-        right_sf = ScrollFrame(r, 330, C["bg"])
-        right_sf.grid(row=1, column=2, sticky="ns", padx=(7, 14), pady=4)
-        right = right_sf.inner
+        # ---- rechts: Optionen in Reitern (Segment | Effekte | Clip | Ausgabe)
+        rw = tk.Frame(r, bg=C["bg"])
+        rw.grid(row=1, column=2, sticky="ns", padx=(7, 14), pady=4)
+        rw.rowconfigure(1, weight=1)
+        tabs = tk.Frame(rw, bg=C["bg"])
+        tabs.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self.right_sf = right_sf = ScrollFrame(rw, 330, C["bg"])
+        right_sf.grid(row=1, column=0, sticky="ns")
+        self.rtab_frames, self.rtab_btns, self.rtab = {}, {}, None
+        for key, label in (("segment", "Segment"), ("effekte", "Effekte"), ("clip", "Clip"), ("ausgabe", "Ausgabe")):
+            self.rtab_frames[key] = tk.Frame(right_sf.inner, bg=C["bg"])
+            self.rtab_btns[key] = self._btn(tabs, label, lambda k=key: self.show_right_tab(k), w=78, bg=C["bg"])
+            self.rtab_btns[key].pack(side="left", padx=(0, 4))
+        right = self.rtab_frames["segment"]
         self._build_seg_panel(right)
+        right = self.rtab_frames["effekte"]
         p, f = self._panel(right, "05 Spur-Effekte", edge=C["green"])
         p.pack(fill="x", pady=(0, 8))
         self._label(f, "Effekte für eine ganze Spur oder das Gesamtbild (liegen über allen Segmenten der Spur; Treffer/Anker gelten für den gerade laufenden Clip).",
@@ -826,6 +846,7 @@ class App:
         self._label(rt, "Ziel").pack(side="left")
         self._combo(rt, self.tfx_target, [MASTER_LABEL] + TRACK_LABELS, width=20, on_select=self._on_tfx_target).pack(side="left", padx=6)
         self.fx_track = FxEditor(self, f, self._track_fx_list, self._track_fx_changed)
+        right = self.rtab_frames["clip"]
         p, f = self._panel(right, "06 Clip-Rhythmus")
         p.pack(fill="x", pady=(0, 8))
         self.lbl_opt = self._label(f, "kein Clip gewählt", dim=False, wraplength=270)
@@ -869,6 +890,7 @@ class App:
         self._check(f, "Ping-Pong (vor und zurück)", self.o_pp, self._apply_opts).pack(fill="x")
         self._check(f, "Rückwärts", self.o_rev, self._apply_opts).pack(fill="x")
 
+        right = self.rtab_frames["ausgabe"]
         p, f = self._panel(right, "07 Projekt & Ausgabe", edge=C["cyan"])
         p.pack(fill="x", pady=(0, 8))
         g2 = tk.Frame(f, bg=C["raised"])
@@ -881,13 +903,44 @@ class App:
         self._combo(g2, self.fps_var, ["24", "25", "30", "50", "60"], width=9).grid(row=2, column=1, padx=6)
         self._label(g2, "Ein-/Ausblenden s").grid(row=3, column=0, sticky="w", pady=3)
         self._spin(g2, self.fade_var, 0, 10, 0.1, width=6, fmt="%.1f").grid(row=3, column=1, padx=6, sticky="w")
-        self._label(g2, "Scan-Modus (Vorschau)").grid(row=4, column=0, sticky="w", pady=3)
-        self._combo(g2, self.scan_var, ["vis", "thermal", "audio"], width=9).grid(row=4, column=1, padx=6)
         self._label(f, "Auflösung = kurze Bildseite (1080p = 1920x1080). Ein-/Ausblenden gilt für das ganze Video.").pack(fill="x", pady=(4, 0))
+
+        p, f = self._panel(right, "Quellenverzeichnis", edge=C["green"])
+        p.pack(fill="x", pady=(0, 8))
+        self._check(f, "Am Ende des Videos Quellen anzeigen", self.cr_on, self._cr_apply).pack(fill="x")
+        g3 = tk.Frame(f, bg=C["raised"])
+        g3.pack(fill="x", pady=(4, 0))
+        self._label(g3, "Überschrift").grid(row=0, column=0, sticky="w", pady=3)
+        self.e_cr_title = tk.Entry(g3, textvariable=self.cr_title, width=16, font=self.f_ui, bg=C["field"], fg=C["text"],
+                                   insertbackground=C["cyan"], relief="flat", highlightthickness=1,
+                                   highlightbackground=C["line2"], highlightcolor=C["cyan"])
+        self.e_cr_title.grid(row=0, column=1, padx=6, sticky="w")
+        self.e_cr_title.bind("<KeyRelease>", lambda e: self._cr_apply())
+        self._label(g3, "Clips pro Seite").grid(row=1, column=0, sticky="w", pady=3)
+        self._spin(g3, self.cr_per, 1, 12, 1, width=6, cmd=self._cr_apply, fmt="%.0f").grid(row=1, column=1, padx=6, sticky="w")
+        self._label(g3, "Sekunden pro Seite").grid(row=2, column=0, sticky="w", pady=3)
+        self._spin(g3, self.cr_secs, 1, 30, 0.5, width=6, cmd=self._cr_apply, fmt="%.1f").grid(row=2, column=1, padx=6, sticky="w")
+        self._check(f, "Vorschaubilder zeigen", self.cr_thumbs, self._cr_apply).pack(fill="x")
+        self._check(f, "Quell-Link unter dem Namen", self.cr_links, self._cr_apply).pack(fill="x")
+        self._check(f, "Auch Clips ohne Künstler nennen", self.cr_unknown, self._cr_apply).pack(fill="x")
+        self.lbl_cr = self._label(f, "", wraplength=250)
+        self.lbl_cr.pack(fill="x", pady=(4, 0))
+        self._cr_info()
+
+        self.show_right_tab("segment")
 
         # ---- Statusleiste
         self.status = tk.Label(r, text="", anchor="w", fg=C["text"], bg=C["panel"], font=self.f_small, padx=12, pady=5)
         self.status.grid(row=2, column=0, columnspan=3, sticky="ew")
+
+    def show_right_tab(self, key):
+        """Reiter der rechten Spalte wechseln."""
+        for k, f in self.rtab_frames.items():
+            f.pack_forget()
+            self.rtab_btns[k].set_active(k == key)
+        self.rtab_frames[key].pack(fill="both", expand=True)
+        self.rtab = key
+        self.right_sf.cv.yview_moveto(0)
 
     def _bind_keys(self):
         r = self.root
@@ -953,14 +1006,14 @@ class App:
         spb = 60.0 / self.bpm
         seg_end = max((s.end for s in self.segs), default=0.0) * spb
         base = max(2.0, self.song["dur"] - self.offset()) if self.song and self.song["dur"] else 32 * spb
-        return max(base, seg_end + 2 * spb)
+        return max(base, seg_end + self.credits_dur() + 2 * spb)
 
     @property
     def clip(self):
         return self.clips[self.sel] if self.sel is not None and 0 <= self.sel < len(self.clips) else None
 
     def set_status(self, text, warn=False):
-        self.status.configure(text=("  PROBLEM  //  " if warn else "  ") + text, fg=C["red"] if warn else C["text"],
+        self.status.configure(text=("  Achtung  ·  " if warn else "  ") + text, fg=C["red"] if warn else C["text"],
                               bg=mix(C["red"], C["bg"], 0.8) if warn else C["panel"])
 
     def _report(self, exc, val, tb):
@@ -1005,17 +1058,31 @@ class App:
         if files:
             self.add_clips(files)
 
-    def add_clips(self, paths):
-        """Clips in die Bibliothek laden UND hinten an die Video-Spur haengen (Reihenfolge wie hinzugefuegt)."""
+    def add_clips(self, paths, info=None):
+        """Clips in die Bibliothek laden UND hinten an die Aktive Spur haengen (Reihenfolge wie hinzugefuegt).
+
+        Fuer jeden neuen Clip fragt ein Fenster nach Name und Kuenstler/Autor (abschaltbar, mit "Ueberspringen"). `info` = {Pfad: {title,
+        artist, source}} (z. B. aus der e621-Suche): dann wird nicht gefragt.
+        """
+        info = info or {}
+        todo = [p for p in paths if not any(os.path.abspath(c.path) == os.path.abspath(p) for c in self.clips)]
+        asked, skip_rest = 0, False
         for p in paths:
             known = next((i for i, c in enumerate(self.clips) if os.path.abspath(c.path) == os.path.abspath(p)), None)
             if known is None:
                 c = Clip(p)
+                meta = info.get(p)
+                if meta:
+                    clipinfo.apply_info(c, meta.get("title") or clipinfo.default_title(p), meta.get("artist"), meta.get("source"), meta.get("credit", True))
+                elif self.ask_clip_info.get() and not skip_rest:
+                    asked += 1
+                    res = self.clip_info_fn(c, asked, len(todo))
+                    skip_rest = res == "skipall"
                 self.clips.append(c)
                 self._load_clip(c)
                 known = len(self.clips) - 1
             else:
-                self.set_status("%s ist schon in der Clip-Liste - als weiteres Segment in die Zeitleiste gelegt." % self.clips[known].name)
+                self.set_status("%s ist schon in der Clip-Liste - als weiteres Segment in die Zeitleiste gelegt." % self.clips[known].label)
             self.segs.append(cp.Seg(kind="clip", clip=known, start=self._video_end(), length=SEG_DEFAULT_BEATS,
                                     track=self.active_track))
         self._refresh_list()
@@ -1023,6 +1090,45 @@ class App:
             self.select(0)
         self._layout_tiles()
         self._redraw_tl()
+
+    def clip_info_dialog(self, c, pos=None, total=None, allow_skip=True):
+        """Fenster fuer Titel/Kuenstler/Quelle eines Clips; Rueckgabe "ok" / "skip" / "skipall"."""
+        dlg = clipinfo.ClipInfoDialog(self, c, C, pos, total, allow_skip, modal=True, ask_var=self.ask_clip_info)
+        res = dlg.run()
+        self._settings["ask_clip_info"] = bool(self.ask_clip_info.get())
+        save_settings(self._settings)
+        return res
+
+    def edit_clip_info(self):
+        """Infos des gewaehlten Clips nachtraeglich aendern."""
+        c = self.clip
+        if c is None:
+            self.set_status("Zuerst einen Clip in der Liste wählen.", warn=True)
+            return None
+        res = self.clip_info_fn(c, None, None, False)
+        self._refresh_list()
+        self._load_opts()
+        self._redraw_tl()
+        return res
+
+    def save_settings(self):
+        try:
+            save_settings(self._settings)
+        except OSError:
+            pass
+
+    def open_e621(self, client_fn=None):
+        """Suchfenster fuer e621 (ein Fenster; erneuter Aufruf holt es nach vorn)."""
+        dlg = getattr(self, "e621_win", None)
+        if dlg is not None and dlg.win.winfo_exists():
+            dlg.win.lift()
+            return dlg
+        self.e621_win = e621ui.E621Dialog(self, C, client_fn or self.e621_client_fn)
+        return self.e621_win
+
+    def _save_ask_info(self):
+        self._settings["ask_clip_info"] = bool(self.ask_clip_info.get())
+        save_settings(self._settings)
 
     def open_clip_editor(self, clip=None):
         """Eigenes Fenster: Frame fuer Frame durchgehen, Loop zuschneiden, Ankerframe finden."""
@@ -1150,7 +1256,7 @@ class App:
         ci = self.sel
         uses = [i for i, sg in enumerate(self.segs) if sg.kind == "clip" and sg.clip == ci]
         if uses:                                    # der Clip liegt in der Zeitleiste: nicht stillschweigend alles loeschen
-            name = self.clips[ci].name
+            name = self.clips[ci].label
             if self.sel_seg in uses:
                 ans = self.ask_ync("Clip entfernen", "„%s“ liegt %d× in der Zeitleiste.\n\n"
                                    "Ja:  Clip UND alle %d Segmente entfernen\n"
@@ -1183,7 +1289,7 @@ class App:
         for i, c in enumerate(self.clips):
             info = "%d Fr." % len(c.frames) if c.frames is not None else c.state
             uses = sum(1 for sg in self.segs if sg.kind == "clip" and sg.clip == i)
-            self.lst.insert("end", "%02d %s  [%s]  ×%d" % (i + 1, c.name, info, uses))
+            self.lst.insert("end", "%02d %s%s  [%s]  ×%d" % (i + 1, c.label, "  ·  %s" % c.artist if c.artist else "", info, uses))
         if self.sel is not None:
             self.lst.selection_clear(0, "end")
             self.lst.selection_set(self.sel)
@@ -1215,7 +1321,7 @@ class App:
                 self.lst_sug.delete(0, "end")
                 self.lbl_fit.configure(text="")
                 return
-            self.lbl_opt.configure(text=c.name)
+            self.lbl_opt.configure(text=c.label)
             self.o_bpl.set(c.bpl)
             self.o_anchor.set(c.plan.anchor if c.plan else (c.anchor or 0))
             self.o_shift.set(c.shift)
@@ -1232,7 +1338,7 @@ class App:
     def _show_analysis(self, c):
         a = c.ana
         if not a:
-            self.lbl_ana.configure(text="%s\n%s" % (c.name, c.state))
+            self.lbl_ana.configure(text="%s\n%s" % (c.label, c.state))
             self.mot.delete("all")
             return
         lp = a["loop"]
@@ -1504,7 +1610,7 @@ class App:
     def play_end(self):
         """Ende der Wiedergabe: letztes Segment (ohne Segmente: Liedende)."""
         e = max((s.end for s in self.segs), default=0.0) * 60.0 / self.bpm
-        return e if e > 0 else self.total_t()
+        return e + self.credits_dur() if e > 0 else self.total_t()
 
     def add_segment(self, ci, start=None, length=SEG_DEFAULT_BEATS):
         """Clip aus der Bibliothek als Segment hinten an die Video-Spur haengen (oder an `start`)."""
@@ -1542,6 +1648,8 @@ class App:
         else:
             self.sel_objs = [self.segs[i]] if i is not None else []
         self.sel_seg = i
+        if i is not None and self.rtab not in (None, "segment", "effekte"):
+            self.show_right_tab("segment")
         seg = self.segs[self.sel_seg] if self.sel_seg is not None else None
         if seg is not None and seg.kind == "clip" and 0 <= seg.clip < len(self.clips) and self.sel != seg.clip:
             self.select(seg.clip)           # Rhythmus-Optionen des zugehoerigen Clips anzeigen
@@ -1787,7 +1895,7 @@ class App:
         self._spin(xy, self.s_py, 0, 100, 5, width=5, cmd=self._apply_seg, fmt="%.0f").pack(side="left", padx=(4, 0))
         self._label(lay, "Bild-in-Bild: Größe unter 100 % - im Programmfenster mit der Maus verschieben.", wraplength=270).grid(
             row=4, column=0, columnspan=2, sticky="w")
-        self._label(cf, "BEAT-EFFEKTE", dim=False).pack(fill="x", pady=(10, 2))
+        self._label(cf, "Beat-Effekte", dim=False, font=self.f_head).pack(fill="x", pady=(12, 3))
         self.fx_seg = FxEditor(self, cf, self._seg_fx_list, self._fx_changed)
         self.lst_fx, self.fx_type, self.fx_amount = self.fx_seg.lst, self.fx_seg.v_type, self.fx_seg.v_amount      # (Selbsttest)
 
@@ -1904,7 +2012,7 @@ class App:
             self.s_start.set(round(seg.start, 3))
             self.s_len.set(round(seg.length, 3))
             if seg.kind == "clip":
-                name = self.clips[seg.clip].name if 0 <= seg.clip < len(self.clips) else "?"
+                name = self.clips[seg.clip].label if 0 <= seg.clip < len(self.clips) else "?"
                 self.lbl_seg.configure(text="Clip-Segment: %s" % name)
                 self.s_fit.set(cp.FITS[seg.fit])
                 self.s_bgblur.set(round(seg.bg_blur * 100))
@@ -2127,31 +2235,28 @@ class App:
         W, H = c.winfo_width(), c.winfo_height()
         if W < 50 or H < 50:
             return
-        x, y, w, h = 4, 4, W - 8, H - 8
+        x, y, w, h = 2, 2, W - 4, H - 4
         aspect = self.aspect_var.get() if self.aspect_var.get() in cp.CANVAS_ASPECTS else "16:9"
         cw, ch = cp.canvas_size(aspect, 360)
-        sc = min((w - 12) / cw, (h - 36) / ch)
+        sc = min((w - 24) / cw, (h - 40) / ch)
         pw, ph = max(32, int(cw * sc) // 2 * 2), max(18, int(ch * sc) // 2 * 2)
         self.pv_size = (pw, ph)
         self.provider.set_size(self.pv_size)
         ex, ey = cp.canvas_size(aspect, cp.RESOLUTIONS.get(self.res_var.get(), 720))
-        c.create_rectangle(x, y, x + w, y + h, outline=C["accent"], width=2, fill=C["panel"])
-        c.create_text(x + 8, y + 12, anchor="w", fill=C["text"], font=self.f_ui,
-                      text="PROGRAMM    %s  ·  Export %dx%d @ %s fps" % (aspect, ex, ey, self.fps_var.get()))
-        cx, cy = x + w / 2, y + 26 + (h - 30) / 2
+        c.create_rectangle(x, y, x + w, y + h, outline=C["line"], width=1, fill=C["bg"])
+        cx, cy = x + w / 2, y + (h - 22) / 2
         img = c.create_image(cx, cy, anchor="center")
-        l, t_, r_, b_ = cx - pw / 2, cy - ph / 2, cx + pw / 2, cy + ph / 2
-        for (px, py, dx, dy) in ((l, t_, 1, 1), (r_, t_, -1, 1), (l, b_, 1, -1), (r_, b_, -1, -1)):
-            c.create_line(px, py, px + 14 * dx, py, fill=C["cyan"])
-            c.create_line(px, py, px, py + 14 * dy, fill=C["cyan"])
-        hud = c.create_text(l + 10, t_ + 14, anchor="w", fill=C["cyan"], font=self.f_small, text="")
+        c.create_rectangle(cx - pw / 2 - 1, cy - ph / 2 - 1, cx + pw / 2 + 1, cy + ph / 2 + 1, outline=C["line2"], width=1)
+        c.create_text(cx, y + h - 12, fill=C["dim"], font=self.f_small, text="%s  ·  %d×%d  ·  %s fps" % (aspect, ex, ey, self.fps_var.get()))
+        hud = c.create_text(cx - pw / 2 + 10, cy - ph / 2 + 14, anchor="w", fill=C["cyan"], font=self.f_small, text="", state="hidden")
         self.prog = dict(img=img, hud=hud, photo=None)
         self._pv_key = None
         self._refresh_program(force=True)
 
     def _render_program(self, t, size=None):
         comp = cp.Composer(self.segs, self.bpm, size or self.pv_size, self.provider, self._fade(),
-                           onsets=self._onsets_beats(), bar_beats=self.bar, track_fx=self.track_fx)
+                           onsets=self._onsets_beats(), bar_beats=self.bar, track_fx=self.track_fx,
+                           credits=self.credits_obj(size or self.pv_size))
         comp._text_cache = self._text_cache             # Text-Bitmaps ueber Frames hinweg behalten
         return comp.render(t)
 
@@ -2167,7 +2272,7 @@ class App:
             if not self.playing and self._pv_key == key:
                 return
         self._pv_key, self._pv_t = key, now
-        img = tint(self._render_program(self.pos), self.scan_var.get())
+        img = self._render_program(self.pos)
         pw, ph = self.pv_size
         pr["photo"] = tk.PhotoImage(data=b"P6 %d %d 255\n" % (pw, ph) + np.ascontiguousarray(img).tobytes(), format="PPM")
         self.pv.itemconfigure(pr["img"], image=pr["photo"])
@@ -2366,8 +2471,8 @@ class App:
         if W < 50 or H < 50:
             return
         if not self.clips:
-            c.create_text(W / 2, H / 2 - 12, text="BD-BÜHNE", fill=C["cyan"], font=self.f_logo)
-            c.create_text(W / 2, H / 2 + 14, text="Clips hinzufügen und ein Lied laden", fill=C["dim"], font=self.f_small)
+            c.create_text(W / 2, H / 2 - 12, text="Noch keine Clips", fill=C["text"], font=self.f_logo)
+            c.create_text(W / 2, H / 2 + 14, text="Clips hinzufügen oder per Drag & Drop ins Fenster ziehen, dann ein Lied laden", fill=C["dim"], font=self.f_small)
             return
         for i, (x, y, w, h) in enumerate(self._tile_grid(len(self.clips), W, H)):
             clip = self.clips[i]
@@ -2375,18 +2480,14 @@ class App:
             col = C["accent"] if sel else C["line2"]
             c.create_rectangle(x, y, x + w, y + h, outline=col, width=2 if sel else 1, fill=C["panel"])
             c.create_text(x + 8, y + 10, anchor="w", fill=C["text"] if sel else C["dim"], font=self.f_ui,
-                          text="%02d  %s%s" % (i + 1, clip.name, "" if clip.ready else "   (%s)" % clip.state))
+                          text="%d  %s%s" % (i + 1, clip.label, "" if clip.ready else "   (%s)" % clip.state))
             t = dict(rect=(x, y, w, h), img=c.create_image(x + w / 2, y + 22 + (h - 26) / 2, anchor="center"),
-                     hud=c.create_text(x + 14, y + 34, anchor="w", fill=C["cyan"], font=self.f_small, text=""), last=None)
-            for (cx, cy, dx, dy) in ((x + 6, y + 22, 1, 1), (x + w - 6, y + 22, -1, 1),
-                                     (x + 6, y + h - 6, 1, -1), (x + w - 6, y + h - 6, -1, -1)):
-                c.create_line(cx, cy, cx + 14 * dx, cy, fill=C["cyan"])
-                c.create_line(cx, cy, cx, cy + 14 * dy, fill=C["cyan"])
+                     hud=c.create_text(x + 14, y + 34, anchor="w", fill=C["cyan"], font=self.f_small, text="", state="hidden"), last=None)
             self.tiles[i] = t
         self._refresh_preview(force=True)
 
     def _photo(self, clip, idx, tw, th):
-        key = (idx, tw, th, self.scan_var.get())
+        key = (idx, tw, th)
         ph = clip.photos.get(key)
         if ph is None:
             fr = clip.frames[idx]
@@ -2394,7 +2495,7 @@ class App:
                 ys = (np.arange(th) * fr.shape[0] / th).astype(int)
                 xs = (np.arange(tw) * fr.shape[1] / tw).astype(int)
                 fr = fr[ys][:, xs]
-            fr = np.ascontiguousarray(tint(fr, self.scan_var.get()))
+            fr = np.ascontiguousarray(fr)
             ph = tk.PhotoImage(data=b"P6 %d %d 255\n" % (tw, th) + fr.tobytes(), format="PPM")
             if len(clip.photos) > 300:
                 clip.photos.clear()
@@ -2415,7 +2516,7 @@ class App:
             sc = min(bw / fw, bh / fh)
             tw, th = max(8, int(fw * sc)), max(8, int(fh * sc))
             idx = clip.plan.frame_at(self._beat_at(clip, self.pos))
-            key = (idx, tw, th, self.scan_var.get(), id(clip.plan))
+            key = (idx, tw, th, id(clip.plan))
             if force or t["last"] != key:
                 t["photo"] = self._photo(clip, idx, tw, th)  # Referenz halten
                 self.pv.itemconfigure(t["img"], image=t["photo"])
@@ -2586,7 +2687,7 @@ class App:
             if dens == "Halber Beat" and ppb >= 14:
                 c.create_line(X((b + .5) * spb), top, X((b + .5) * spb), H, fill=mix(C["accent"], C["field"], 0.85))
             if down or (dens != "Takt" and ppb >= 6):
-                c.create_line(x, 4 if down else 14, x, H, fill=C["accent"] if down else mix(C["accent"], C["field"], 0.8))
+                c.create_line(x, 4 if down else 14, x, H, fill=mix(C["accent"], C["field"], 0.45) if down else mix(C["accent"], C["field"], 0.9))
             if down and ppb * bar >= 34:
                 c.create_text(x + 3, 10, anchor="w", fill=C["accent"], font=self.f_small, text=str(b // bar + 1))
         # ---- Video-Spuren (hoechste oben, V1 = Hintergrund unten): Clip-Segmente
@@ -2615,7 +2716,7 @@ class App:
                 clip = self.clips[seg.clip] if 0 <= seg.clip < len(self.clips) else None
                 yb = yv + hv - 2
                 c.create_rectangle(x0, yv, x1, yb, fill=mix(C["cyan"], C["field"], 0.72),
-                                   outline=C["accent"] if sel else C["cyan"], width=2 if sel else 1)
+                                   outline=C["accent"] if sel else mix(C["cyan"], C["field"], 0.5), width=2 if sel else 1)
                 if clip is not None and clip.ready and tr == 0:               # Loop-Grenzen und Treffer innerhalb des Segments
                     pl = clip.plan
                     U, T = self._axis(clip)
@@ -2652,9 +2753,18 @@ class App:
                 if seg.fx:
                     c.create_text(x1 - 4, yv + 9, anchor="e", font=self.f_small, fill=C["green"], text="FX%d" % len(seg.fx))
                 if x1 - x0 > 40:
-                    label = "%02d %s%s" % (seg.clip + 1, clip.name if clip else "?", ("  %d%%" % round(seg.opacity * 100)) if tr and seg.opacity < 1 else "")
+                    label = "%02d %s%s" % (seg.clip + 1, clip.label if clip else "?", ("  %d%%" % round(seg.opacity * 100)) if tr and seg.opacity < 1 else "")
                     c.create_text(x0 + 6, yv + 9, anchor="w", font=self.f_small, fill=C["accent"] if sel else C["text"], text=label)
                 self._tl_items.append((x0, yv, x1, yb, idx))
+        cdur = self.credits_dur()
+        if cdur > 0:                                                     # Quellenverzeichnis hinter dem letzten Segment
+            vend = max((sg.end for sg in self.segs), default=0.0) * spb
+            xa, xb = X(vend), X(vend + cdur)
+            yv = y_vid + (n_tr - 1) * ov_h
+            c.create_rectangle(xa, yv, xb, yv + vid_h - 2, fill=mix(C["green"], C["field"], 0.82), outline=mix(C["green"], C["field"], 0.5))
+            if xb - xa > 60:
+                c.create_text(xa + 6, yv + 9, anchor="w", font=self.f_small, fill=C["green"],
+                              text="QUELLEN · %d Seite%s" % (self.credits_obj().n_pages, "" if self.credits_obj().n_pages == 1 else "n"))
         if not has_clip:
             c.create_text(8, y_vid + (n_tr - 1) * ov_h + vid_h / 2 - 1, anchor="w", font=self.f_small, fill=C["dim"],
                           text="VIDEO  -  Clips hinzufügen: sie reihen sich hier hintereinander an")
@@ -2956,14 +3066,16 @@ class App:
         """
         clips = [(c, dict(bpl=c.bpl, bpl_auto=c.bpl_auto, anchor=c.anchor, snap=c.snap, pingpong=c.pingpong,
                           reverse=c.reverse, shift=c.shift, ref=c.ref, auto_mode=c.auto_mode, trim=c.trim,
+                          title=c.title, artist=c.artist, source=c.source, credit=c.credit,
                           **(dict(ana=c.ana, frames=c.frames) if c.ready else {}))) for c in self.clips]
         segs = [s.to_dict() for s in self.segs]
         vars_ = dict(bpm=round(self.bpm, 3), adj=round(self.offset_adj, 4), vol=round(self._vol() * 100.0, 1),
                      aspect=self.aspect_var.get(), res=self.res_var.get(), fps=self.fps_var.get(), fade=round(self._fade(), 2),
-                     tfx=json.dumps({str(k): v for k, v in self.track_fx.items()}, sort_keys=True))
+                     tfx=json.dumps({str(k): v for k, v in self.track_fx.items()}, sort_keys=True),
+                     cr=json.dumps(self._cr_read(), sort_keys=True))
         sig = (tuple(id(c) for c, _ in clips),
                tuple((p["bpl_auto"], None if p["bpl_auto"] else p["bpl"], p["anchor"], p["snap"], p["pingpong"], p["reverse"],
-                      p["shift"], p["ref"], p["auto_mode"], p["trim"]) for _, p in clips),
+                      p["shift"], p["ref"], p["auto_mode"], p["trim"], p["title"], p["artist"], p["source"], p["credit"]) for _, p in clips),
                tuple(tuple(sorted(d.items())) for d in segs), tuple(sorted(vars_.items())))
         return {"sig": sig, "clips": clips, "segs": segs, "vars": vars_}
 
@@ -3010,6 +3122,8 @@ class App:
             return "Clip-Rhythmus geändert"
         if a["vars"].get("tfx") != b["vars"].get("tfx"):
             return "Spur-Effekte geändert"
+        if a["vars"].get("cr") != b["vars"].get("cr"):
+            return "Quellenverzeichnis geändert"
         for k, name in (("bpm", "BPM"), ("vol", "Lautstärke"), ("adj", "Versatz")):
             if a["vars"][k] != b["vars"][k]:
                 return name + " geändert"
@@ -3038,6 +3152,9 @@ class App:
             c.rebuild()
         self.segs = [cp.Seg.from_dict(d) for d in st["segs"]]
         self.track_fx = self._tfx_from(json.loads(v.get("tfx") or "{}"))
+        self._cr_set(json.loads(v.get("cr") or "{}"))
+        self._cr_cache = None
+        self._cr_info()
         self.fx_track.refresh(0)
         self.sel = min(self.sel, len(self.clips) - 1) if self.clips and self.sel is not None else (0 if self.clips else None)
         self.sel_seg, self.sel_objs = None, []
@@ -3075,6 +3192,68 @@ class App:
         return True
 
     # ---------------------------------------------------------------- Projekte (zum spaeter Weiterbearbeiten)
+    # ---- Quellenverzeichnis
+    def _cr_set(self, d):
+        """Einstellungen (Dict) in Variablen und self.credits uebernehmen."""
+        self.credits = crd.clean_settings(d)
+        c = self.credits
+        self.cr_on.set(c["on"]), self.cr_thumbs.set(c["thumbs"]), self.cr_links.set(c["links"]), self.cr_unknown.set(c["unknown"])
+        self.cr_title.set(c["title"]), self.cr_per.set(str(c["per_page"])), self.cr_secs.set("%.1f" % c["page_seconds"])
+
+    def _cr_read(self):
+        c = dict(self.credits)
+
+        def num_(var, key):
+            try:
+                return float(var.get().replace(",", "."))
+            except (tk.TclError, ValueError):
+                return c[key]
+        c.update(on=bool(self.cr_on.get()), thumbs=bool(self.cr_thumbs.get()), links=bool(self.cr_links.get()),
+                 unknown=bool(self.cr_unknown.get()), title=self.cr_title.get(),
+                 per_page=num_(self.cr_per, "per_page"), page_seconds=num_(self.cr_secs, "page_seconds"))
+        return crd.clean_settings(c)
+
+    def _cr_apply(self):
+        new = self._cr_read()
+        if new != self.credits:
+            self.credits = new
+            self._cr_cache = None
+            self._cr_info()
+            self._redraw_tl()
+            self._refresh_preview(force=True)
+
+    def _cr_entries(self):
+        return crd.collect_entries(self.clips, self.segs, self.credits["unknown"]) if self.credits["on"] else []
+
+    def _cr_info(self):
+        if not hasattr(self, "lbl_cr"):
+            return
+        n = len(self._cr_entries())
+        pages = len(crd.paginate(range(n), self.credits["per_page"]))
+        txt = ("%d Einträge auf %d Seite%s, +%s" % (n, pages, "" if pages == 1 else "n", fmt_time(pages * self.credits["page_seconds"]))
+               if n else ("Noch kein Clip mit Künstler im Video (Künstler mit „Name / Künstler …“ eintragen)." if self.credits["on"]
+                          else "Aus. Zeigt die benutzten Clips mit Titel und Künstler als letzte Seiten."))
+        self.lbl_cr.configure(text=txt)
+
+    def credits_obj(self, size=None):
+        """Quellenverzeichnis fuer die Vorschau (None, wenn aus oder nichts zu zeigen). Wird zwischengespeichert."""
+        entries = self._cr_entries() if self.segs else []
+        if not entries:
+            return None
+        size = tuple(size or self.pv_size)
+        key = (tuple((e["clip"], e["title"], e["artist"], e["source"]) for e in entries), tuple(sorted(self.credits.items())), size,
+               tuple((c.gen, c.ready, c.plan.anchor if c.plan else 0) for c in self.clips))
+        if self._cr_cache is None or self._cr_cache[0] != key:
+            def thumb(ci):
+                c = self.clips[ci]
+                return c.frames[min(c.plan.anchor, len(c.frames) - 1)] if c.ready else None
+            self._cr_cache = (key, crd.Credits(entries, size, self.credits, thumb))
+        return self._cr_cache[1]
+
+    def credits_dur(self):
+        cr = self.credits_obj()
+        return cr.duration if cr is not None else 0.0
+
     def _fade(self):
         try:
             return max(0.0, min(10.0, float(self.fade_var.get())))
@@ -3097,15 +3276,17 @@ class App:
             "song": ({**entry(self.song["path"]), "offset_adj": round(self.offset_adj, 4)} if self.song else None),
             "settings": {"band": self.band_var.get(), "sens": round(self._sens(), 2), "aspect": self.aspect_var.get(),
                          "res": self.res_var.get(), "fps": self.fps_var.get(), "fade": round(self._fade(), 2),
-                         "scan": self.scan_var.get(), "density": self.dens_var.get(), "magnet": bool(self.magnet_var.get()),
+                         "density": self.dens_var.get(), "magnet": bool(self.magnet_var.get()),
                          "volume": round(self._vol() * 100.0, 1)},
             "clips": [{**entry(c.path), "bpl": c.bpl, "bpl_auto": c.bpl_auto, "anchor": c.anchor, "snap": c.snap,
                        "pingpong": c.pingpong, "reverse": c.reverse, "shift": c.shift, "ref": c.ref,
-                       "auto_mode": c.auto_mode, "trim": list(c.trim) if c.trim else None} for c in self.clips],
+                       "auto_mode": c.auto_mode, "trim": list(c.trim) if c.trim else None,
+                       "title": c.title, "artist": c.artist, "source": c.source, "credit": c.credit} for c in self.clips],
             "segments": [sg.to_dict() for sg in self.segs],
             "selected": self.sel, "selected_seg": self.sel_seg,
             "loop": {"a": self.loop_a, "b": self.loop_b, "on": bool(self.loop_var.get())},
             "track_fx": {str(k): v for k, v in self.track_fx.items()},
+            "credits": self._cr_read(),
             "tracks": self.track_count(),
         }
 
@@ -3418,7 +3599,7 @@ class App:
                         selectbackground=C["cyan"], selectforeground=C["on_accent"], font=self.f_small, relief="flat",
                         highlightthickness=1, highlightbackground=C["line2"], activestyle="none", exportselection=False)
         for i, c_ in enumerate(self.clips):
-            lb.insert("end", "%02d  %s" % (i + 1, c_.name))
+            lb.insert("end", "%02d  %s" % (i + 1, c_.label))
         lb.selection_set(0, "end")
         lb.grid(row=9, column=1, sticky="w", **pad)
         self._check(d, "Vorhandene Segmente dieser Spur im Bereich ersetzen", replace, lambda: None).grid(row=10, column=0, columnspan=2, sticky="w", **pad)
@@ -3444,6 +3625,7 @@ class App:
         if self._pending_snapshot and not self._song_busy and all(c.state != "lädt" for c in self.clips):
             self._saved_snap, self._pending_snapshot = self._snapshot(), False   # Projekt fertig geladen: Bezugspunkt
         self._update_title()
+        self._cr_info()
         if not self.playing:
             self._sync_audio()
         if time.time() - self._autosave_t >= AUTOSAVE_S:
@@ -3496,6 +3678,8 @@ class App:
         self.clips, self.sel, self.segs, self.sel_seg = [], None, [], None
         self.sel_objs, self.n_tracks, self.active_track = [], 1, 0
         self.track_fx = {}
+        self._cr_set(crd.DEFAULTS)
+        self._cr_cache = None
         self.loop_a = self.loop_b = None
         self.loop_var.set(False)
         self.song, self.wave, self.bass, self.bass_abs, self._bass_cache = None, None, None, [], None
@@ -3541,7 +3725,6 @@ class App:
         self.aspect_var.set(pick(st.get("aspect"), cp.CANVAS_ASPECTS, "16:9"))      # alte Werte ("orig") -> 16:9
         self.res_var.set(pick(st.get("res"), cp.RESOLUTIONS, "720p"))
         self.fps_var.set(pick(str(st.get("fps", "30")), ("24", "25", "30", "50", "60"), "30"))
-        self.scan_var.set(pick(st.get("scan"), ("vis", "thermal", "audio"), "vis"))
         self.dens_var.set(pick(st.get("density"), ("Takt", "Beat", "Halber Beat"), "Beat"))
         self.band_var.set(pick(st.get("band"), ("Auto", "Alle", "Bass"), "Auto"))
         self.fade_var.set(num(st.get("fade"), 0, 10, 0.0))
@@ -3556,6 +3739,8 @@ class App:
         self.loop_var.set(bool(lp.get("on")) and ok_loop)
         self.n_tracks = int(num(d.get("tracks"), 1, cp.TRACKS, 1))
         self.track_fx = self._tfx_from(d.get("track_fx"))
+        self._cr_set(d.get("credits"))
+        self._cr_cache = None
         self.active_track = 0
         missing, idx_map = [], {}
         for old_i, e in enumerate(d.get("clips") or []):
@@ -3570,6 +3755,7 @@ class App:
             c.shift = num(e.get("shift"), -4, 4, 0.0)
             c.ref = pick(e.get("ref"), REF_LABELS, "grid")
             c.auto_mode = pick(e.get("auto_mode"), rl.SUGGEST_MODES, "balanced")
+            clipinfo.apply_info(c, e.get("title"), e.get("artist"), e.get("source"), e.get("credit", True))
             tr = e.get("trim")
             c.trim = (int(tr[0]), int(tr[1])) if isinstance(tr, list) and len(tr) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in tr) \
                 and tr[0] >= 0 and tr[1] >= 1 else None
@@ -3708,6 +3894,8 @@ class App:
         bpm, song, off, fade, vol = self.bpm, self.song, self.offset(), self._fade(), self._vol()
         onsets, bar_beats = list(self._onsets_beats()), self.bar
         track_fx = {k: [dict(e) for e in v] for k, v in self.track_fx.items()}
+        cr_entries = self._cr_entries() if segs else []
+        cr_spec = {"entries": cr_entries, "settings": dict(self.credits)} if cr_entries else None
 
         def work():
             def prog(k, total):
@@ -3715,7 +3903,7 @@ class App:
             return cp.export_project(segs, clips, bpm, size, int(fps), out,
                                      audio=song["path"] if song and fmt == "mp4" else None, audio_offset=off,
                                      clocks=clocks, fade=fade, until_song=until_song, progress=prog, song_volume=vol,
-                                     onsets=onsets, bar_beats=bar_beats, track_fx=track_fx)
+                                     onsets=onsets, bar_beats=bar_beats, track_fx=track_fx, credits=cr_spec)
 
         def done(res_):
             self.exporting = False
@@ -3754,6 +3942,7 @@ def selftest(app, ffmpeg_out):
     tmp = tempfile.mkdtemp(prefix="rl_selftest_")
     os.environ["APPDATA"] = tmp          # Einstellungen des Selbsttests nicht in die echten schreiben
     app._settings = {}
+    app.ask_clip_info.set(False)                                  # kein Dialog beim Hinzufuegen (blockiert den Test)
 
     def pump(secs=0.0, until=None, timeout=90.0):
         end, t0 = time.time() + secs, time.time()
@@ -4858,6 +5047,206 @@ def selftest(app, ffmpeg_out):
         app.pv_size = keep_pv
         app.provider.set_size(keep_pv)
         app._layout_tiles()
+
+    # ---- 16) Clip-Infos: Dialog beim Hinzufuegen, Titel/Kuenstler/Quelle, Projekt, Rueckgaengig
+    import clipinfo as ci_
+    app.ask_clip_info.set(True)
+    new_files = []
+    for k in range(4):
+        pth = os.path.join(tmp, "neu_%d.gif" % k)
+        shutil.copy(g1, pth)
+        new_files.append(pth)
+    calls16 = []
+
+    def fake_info(c, pos, total, allow_skip=True):
+        calls16.append((c.name, pos, total, allow_skip))
+        if pos == 1:
+            ci_.apply_info(c, "  Mein   Titel ", "Künstler A", "https://example.org/a", True)
+            return "ok"
+        return "skipall"
+    app.clip_info_fn = fake_info
+    n_before = len(app.clips)
+    app.add_clips(new_files[:3])
+    assert calls16 == [("neu_0.gif", 1, 3, True), ("neu_1.gif", 2, 3, True)], "gefragt wird bis 'Alle ueberspringen': %s" % calls16
+    c0, c1, c2 = app.clips[n_before:n_before + 3]
+    assert (c0.title, c0.artist, c0.source, c0.credit) == ("Mein Titel", "Künstler A", "https://example.org/a", True), "Eingaben bereinigt uebernommen"
+    assert (c1.title, c1.artist) == ("", "") and c1.label == "neu_1.gif" and c2.label == "neu_2.gif", "uebersprungene Clips behalten den Dateinamen"
+    app._refresh_list()
+    assert "Mein Titel" in app.lst.get(n_before) and "Künstler A" in app.lst.get(n_before), app.lst.get(n_before)
+    pump(until=ready)
+    app.select(n_before)
+    assert app.lbl_opt.cget("text") == "Mein Titel", "Anzeigename im Rhythmus-Bereich"
+    seg_c0 = next(s for s in app.segs if s.clip == n_before)
+    assert "Mein Titel" in "".join(str(x) for x in [app.clips[seg_c0.clip].label]), "Anzeigename fuer Zeitleiste"
+    # info= (z. B. e621): keine Rueckfrage
+    calls16.clear()
+    app.add_clips([new_files[3]], info={new_files[3]: {"title": "e621 #42", "artist": "Künstler B", "source": "https://e621.net/posts/42"}})
+    assert not calls16, "mit info= wird nicht gefragt"
+    c3 = app.clips[-1]
+    assert (c3.title, c3.artist, c3.source, c3.credit) == ("e621 #42", "Künstler B", "https://e621.net/posts/42", True)
+    pump(until=ready)
+    # Dialog selbst (nicht modal)
+    dlg = ci_.ClipInfoDialog(app, c1, C, 2, 5, True, modal=False, ask_var=app.ask_clip_info)
+    app.root.update()
+    assert dlg.v_title.get() == "neu_1" and dlg.v_artist.get() == "" and dlg.v_credit.get() is True, "Vorgabe: Dateiname ohne Endung"
+    assert "Künstler A" in dlg.e_artist.cget("values") and "Künstler B" in dlg.e_artist.cget("values"), "Kuenstler-Vorschlaege aus den vorhandenen Clips"
+    dlg.v_title.set("Zweiter Clip")
+    dlg.v_artist.set("Künstler C")
+    dlg.v_credit.set(False)
+    dlg.ok()
+    assert dlg.result == "ok" and (c1.title, c1.artist, c1.credit) == ("Zweiter Clip", "Künstler C", False) and not dlg.win.winfo_exists()
+    dlg = ci_.ClipInfoDialog(app, c2, C, 1, 1, True, modal=False)
+    dlg.v_artist.set("wird verworfen")
+    dlg.skip()
+    assert dlg.result == "skip" and c2.artist == "", "Ueberspringen aendert nichts"
+    dlg = ci_.ClipInfoDialog(app, c2, C, 1, 3, True, modal=False)
+    dlg.skip_all()
+    assert dlg.result == "skipall"
+    # Nachtraeglich aendern
+    app.select(n_before + 2)
+    seen = []
+    app.clip_info_fn = lambda c, pos, total, allow_skip=True: (seen.append((c.name, allow_skip)), ci_.apply_info(c, "Dritter", "Künstler D", "", True), "ok")[2]
+    assert app.edit_clip_info() == "ok" and seen == [("neu_2.gif", False)] and app.clips[n_before + 2].artist == "Künstler D", "Name/Kuenstler nachtraeglich"
+    # Rueckgaengig + Projekt
+    app._undo_tick(force=True)
+    app.clip_info_fn = lambda c, pos, total, allow_skip=True: (ci_.apply_info(c, "Dritter geaendert", "Künstler E", "", False), "ok")[1]
+    app.edit_clip_info()
+    app._undo_tick(force=True)
+    assert app.clips[n_before + 2].artist == "Künstler E"
+    assert app.undo() and app.clips[n_before + 2].artist == "Künstler D" and app.clips[n_before + 2].title == "Dritter", "Undo der Clip-Infos"
+    assert app.redo() and app.clips[n_before + 2].artist == "Künstler E"
+    pj10 = os.path.join(tmp, "proj", "infos" + PROJECT_EXT)
+    assert app.save_project(path=pj10)
+    want16 = [(c.title, c.artist, c.source, c.credit) for c in app.clips]
+    app._reset_project()
+    assert app.load_project(pj10)
+    pump(until=lambda: ready() and app.song is not None)
+    assert [(c.title, c.artist, c.source, c.credit) for c in app.clips] == want16, "Clip-Infos im Projekt"
+    app.clip_info_fn = app.clip_info_dialog
+    app.ask_clip_info.set(False)
+
+    # ---- 17) Quellenverzeichnis: Einstellungen, Dauer, Vorschau, Zeitleiste, Rueckgaengig, Projekt, Export
+    app.track_fx = {}
+    for i, c in enumerate(app.clips):
+        c.title, c.artist, c.source, c.credit = "Clip %d" % i, ("Künstler %d" % i if i % 3 != 2 else ""), "https://e621.net/posts/%d" % (100 + i), True
+    app.segs = [cp.Seg(kind="clip", clip=i, start=4 * i, length=4) for i in range(len(app.clips))]
+    app.sel_seg, app.sel_objs = None, []
+    app._refresh_list()
+    app._redraw_tl()
+    spb17 = 60.0 / app.bpm
+    vend17 = max(s_.end for s_ in app.segs) * spb17
+    n_art = sum(1 for c in app.clips if c.artist)
+    assert app.credits_obj() is None and abs(app.play_end() - vend17) < 1e-6, "Standard: aus"
+    app._undo_tick(force=True)
+    app.cr_on.set(True)
+    app.cr_per.set("2")
+    app.cr_secs.set("3.0")
+    app._cr_apply()
+    cr17 = app.credits_obj()
+    assert cr17 is not None and len(cr17.entries) == n_art and cr17.n_pages == -(-n_art // 2), (len(cr17.entries), n_art)
+    assert abs(app.credits_dur() - 3.0 * cr17.n_pages) < 1e-9 and abs(app.play_end() - vend17 - app.credits_dur()) < 1e-6, "Dauer inkl. Verzeichnis"
+    assert "%d Einträge" % n_art in app.lbl_cr.cget("text"), app.lbl_cr.cget("text")
+    assert app.total_t() >= app.play_end()
+    img_v = app._render_program(vend17 - 0.2, (320, 180))
+    img_c = app._render_program(vend17 + 1.5, (320, 180))
+    assert img_c.shape == (180, 320, 3) and abs(int(img_c.mean()) - int(img_v.mean())) > 0 and int((img_c > 200).all(axis=2).sum()) > 30, "Seite mit Text in der Vorschau"
+    assert app.cr_title.get() == "Quellen"
+    app._redraw_tl()
+    texts = [app.tl.itemcget(i_, "text") for i_ in app.tl.find_all() if app.tl.type(i_) == "text"]
+    assert any(t_.startswith("QUELLEN") for t_ in texts), "Block in der Zeitleiste"
+    app.cr_unknown.set(True)
+    app._cr_apply()
+    assert len(app.credits_obj().entries) == len(app.clips), "auch ohne Künstler"
+    app.cr_unknown.set(False)
+    app._cr_apply()
+    app.cr_secs.set("abc")                                     # ungueltige Eingabe: alter Wert bleibt
+    app._cr_apply()
+    assert app.credits["page_seconds"] == 3.0
+    app._undo_tick(force=True)
+    assert app.undo() and not app.cr_on.get() and app.credits_obj() is None, "Undo schaltet das Verzeichnis wieder aus"
+    assert app.redo() and app.cr_on.get() and app.credits["per_page"] == 2
+    pj17 = os.path.join(tmp, "proj", "quellen" + PROJECT_EXT)
+    assert app.save_project(path=pj17)
+    want17 = dict(app.credits)
+    app._reset_project()
+    assert app.credits == crd.DEFAULTS and not app.cr_on.get(), "Neues Projekt: Standard"
+    assert app.load_project(pj17)
+    pump(until=lambda: ready() and app.song is not None)
+    assert app.credits == want17 and app.cr_per.get() == "2", "Quellenverzeichnis im Projekt"
+    app.segs = [cp.Seg(kind="clip", clip=i, start=4 * i, length=1) for i in range(min(2, len(app.clips)))]
+    app.cr_per.set("6")
+    app.cr_secs.set("1.0")
+    app._cr_apply()
+    pump(until=ready)
+    out17 = _export_and_wait(app, pump, os.path.join(tmp, "exp17"), "quellen")
+    dur17 = rl.probe(out17)["duration"]
+    assert abs(dur17 - app.play_end()) < 0.35 and app.credits_dur() == 1.0, "Export-Dauer %.2f statt %.2f" % (dur17, app.play_end())
+    app.cr_on.set(False)
+    app._cr_apply()
+
+    # ---- 18) e621-Suche: Fenster, Anfrage, Auswahl, Download, Einfuegen mit Kuenstler (ohne Netz, mit Ersatz-Client)
+    import io as io_
+    from PIL import Image as Img_
+    import e621 as e6_
+    jpg = io_.BytesIO()
+    Img_.new("RGB", (80, 60), (200, 40, 90)).save(jpg, "JPEG")
+
+    class FakeClient:
+        def __init__(self):
+            self.queries, self.dl = [], []
+
+        def search(self, q, page=1, limit=30):
+            self.queries.append((q, page))
+            base = 1000 + 10 * (page - 1)
+            return [{"id": base + k, "url": "https://static1.e621.net/x%d.gif" % (base + k), "ext": "gif", "size": 10, "width": 8, "height": 6,
+                     "preview": "https://static1.e621.net/p%d.jpg" % (base + k), "rating": "s", "score": 3, "duration": 1.0,
+                     "artists": ["Zeichner %d" % k], "artist": "Zeichner %d" % k, "page": "https://e621.net/posts/%d" % (base + k)} for k in range(3)]
+
+        def preview(self, p):
+            return jpg.getvalue()
+
+        def download(self, p, folder, progress=None):
+            os.makedirs(folder, exist_ok=True)
+            dest = os.path.join(folder, "e621_%d.gif" % p["id"])
+            shutil.copy(g1, dest)
+            self.dl.append(p["id"])
+            return dest
+    fc = FakeClient()
+    app._settings["e621_dir"] = os.path.join(tmp, "e621dl")
+    dlg = app.open_e621(lambda: fc)
+    assert app.open_e621() is dlg, "nur ein Fenster"
+    dlg.v_tags.set("  cat   loop ")
+    dlg.v_rating.set("Nur Safe")
+    dlg.v_webm.set(False)
+    dlg.v_dur.set("12")
+    dlg.v_order.set("Beste Bewertung")
+    assert dlg.query_text() == "cat loop rating:s type:gif duration:<=12 order:score", dlg.query_text()
+    dlg.search()
+    pump(until=lambda: len(dlg.posts) == 3 and not dlg.busy)
+    assert fc.queries == [("cat loop rating:s type:gif duration:<=12 order:score", 1)] and len(dlg.cells) == 3 and all(dlg.photos[i] for i in range(3)), "Treffer mit Vorschau"
+    dlg.more()
+    pump(until=lambda: len(dlg.posts) == 6 and not dlg.busy)
+    assert fc.queries[-1][1] == 2, "naechste Seite"
+    dlg.toggle(0)
+    dlg.toggle(4)
+    dlg.toggle(4)
+    dlg.toggle(5)
+    assert dlg.sel == {0, 5}
+    n18 = len(app.clips)
+    app.ask_clip_info.set(True)
+    asked18 = []
+    app.clip_info_fn = lambda *a, **k: asked18.append(1) or "ok"
+    dlg.add_selected()
+    pump(until=lambda: len(app.clips) == n18 + 2 and not dlg.busy)
+    assert not asked18, "e621-Clips werden ohne Rueckfrage uebernommen"
+    assert fc.dl == [1000, 1012] and [c.artist for c in app.clips[-2:]] == ["Zeichner 0", "Zeichner 2"], [c.artist for c in app.clips[-2:]]
+    assert app.clips[-2].title == "e621 #1000" and app.clips[-2].source == "https://e621.net/posts/1000" and app.clips[-2].credit
+    assert not dlg.sel and "2 Clip" in dlg.lbl.cget("text"), dlg.lbl.cget("text")
+    pump(until=ready)
+    assert app._settings.get("e621_dir") == os.path.join(tmp, "e621dl")
+    dlg.close()
+    app.clip_info_fn = app.clip_info_dialog
+    app.ask_clip_info.set(False)
 
     # ---- 12) Updates: Release finden, Dialog, Pruefsumme, Installation anstossen (ohne echtes Netz)
     import hashlib
