@@ -484,8 +484,12 @@ class Composer:
         """Dauer bis zum letzten Segment (ohne Quellenverzeichnis)."""
         return self.end_beats() * self.spb
 
+    def credits_start(self):
+        """Beginn des Quellenverzeichnisses in Sekunden: nie vor dem Videoende."""
+        return max(self.video_duration(), self.credits.start_t if self.credits else 0.0)
+
     def duration(self):
-        return self.video_duration() + (self.credits.duration if self.credits else 0.0)
+        return self.credits_start() + (self.credits.duration if self.credits else 0.0)
 
     def black(self):
         return np.zeros((self.H, self.W, 3), np.uint8)
@@ -655,7 +659,7 @@ class Composer:
     def render(self, t):
         """Bild bei Zeit t (Sekunden), (H, W, 3) uint8."""
         b = t / self.spb
-        vend = self.video_duration()
+        vend = self.credits_start()
         cf = self.credits.frame(t - vend) if self.credits is not None and t >= vend else None
         if cf is not None:                      # Quellenverzeichnis: eigene Seiten statt Video
             frame = cf
@@ -827,14 +831,9 @@ class ExportProvider:
         u = clip_position(t, t0, self.spb, seg.restart, self.clocks.get(seg.clip))
         return fr[min(c.plan.frame_at(u), len(fr) - 1)]
 
-    def thumb(self, ci):
-        """Ein Bild des Clips (am Anker-Frame, hoechstens 640 px breit) fuer das Quellenverzeichnis."""
-        c = self.clips[ci]
-        a = c.ana
-        w, h, vf = rl._target(a["width"], a["height"], 640, "orig", "cover")
-        idx = a["loop"]["start"] + (c.plan.anchor if getattr(c, "plan", None) is not None else 0)
-        fr = rl.read_frames(c.path, a["fps"], w, h, max_frames=idx + 1, vf_scale=vf)
-        return fr[min(len(fr) - 1, idx)]
+    def thumb(self, ci, t=0.0):
+        """Bewegtes Vorschaubild fuer das Quellenverzeichnis: Bild des Clips t Sekunden nach Beginn (laeuft im Takt, wie im Video)."""
+        return self.frame(Seg(kind="clip", clip=ci, fit="cover"), t, 0.0)
 
     def source(self, seg):
         """(ClipPlan, BassClock oder None) des Clips - fuer Effekte, die an Treffer/Anker-Frame haengen."""
@@ -861,7 +860,7 @@ def export_project(segs, clips, bpm, size, fps, out, audio=None, audio_offset=0.
     with tempfile.TemporaryDirectory(prefix="rl_export_", ignore_cleanup_errors=True) as tmp:
         provider = ExportProvider(clips, size, spb, clocks, tmp)
         try:
-            cr = crd.Credits(credits["entries"], size, credits.get("settings"), provider.thumb) if credits and credits.get("entries") else None
+            cr = crd.Credits(credits["entries"], size, credits.get("settings"), provider.thumb, credits.get("start", 0.0)) if credits and credits.get("entries") else None
             comp = Composer(segs, bpm, size, provider, fade, onsets, bar_beats, track_fx, cr)
             dur = comp.duration()
             if until_song and audio:

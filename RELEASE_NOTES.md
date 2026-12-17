@@ -1,5 +1,9 @@
 Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei. Wer 3.6.1 oder neuer hat: *Updates* im Kopf des Fensters.
 
+**Neu in 3.9.1 - Quellen am Liedende, verschiebbar, bewegte Bilder; rechte Spalte aufgeteilt**
+- Das Quellenverzeichnis beginnt automatisch am Ende des Liedes und lässt sich in der Zeitleiste verschieben; die Vorschaubilder laufen im Takt.
+- Rechte Spalte in fünf Reiter geteilt (Segment, Effekte, Spuren, Clip, Ausgabe) statt einer langen Liste.
+
 **Neu in 3.9 - Design, Clip-Infos, Quellenverzeichnis, e621-Suche**
 - Aufgeräumte, flache Oberfläche ohne Deko-Funktionen (Farbfilter/Scan-Modus entfernt); rechte Spalte mit Reitern.
 - Beim Hinzufügen eines Clips fragt ein Fenster nach Name und Künstler (abschaltbar, überspringbar).

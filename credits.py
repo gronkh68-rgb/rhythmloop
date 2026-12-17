@@ -9,7 +9,8 @@ import os
 
 import numpy as np
 
-DEFAULTS = {"on": False, "title": "Quellen", "per_page": 6, "page_seconds": 5.0, "thumbs": True, "links": False, "unknown": False}
+DEFAULTS = {"on": False, "title": "Quellen", "per_page": 6, "page_seconds": 5.0, "thumbs": True, "links": False, "unknown": False,
+            "start": None}       # Beginn in Beats; None = automatisch am Ende des Liedes (bzw. hinter dem letzten Segment)
 BG = (10, 14, 20)
 TITLE_COLOR = (230, 237, 243)
 ARTIST_COLOR = (150, 175, 200)
@@ -27,6 +28,8 @@ def clean_settings(d):
             v = d.get(key)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 out[key] = conv(min(hi, max(lo, v)))
+        st = d.get("start")
+        out["start"] = float(st) if isinstance(st, (int, float)) and not isinstance(st, bool) and st >= 0 else None
         for key in ("thumbs", "links", "unknown"):
             out[key] = bool(d.get(key, out[key]))
     return out
@@ -76,14 +79,15 @@ def _short_link(url, limit=44):
 class Credits:
     """Seiten des Quellenverzeichnisses. entries: Liste wie collect_entries; thumb_fn(clip_index) -> uint8-Bild oder None."""
 
-    def __init__(self, entries, size, settings=None, thumb_fn=None):
+    def __init__(self, entries, size, settings=None, thumb_fn=None, start=0.0):
         self.entries = list(entries)
         self.size = (int(size[0]), int(size[1]))
         self.s = clean_settings(settings)
         self.thumb_fn = thumb_fn
+        self.start_t = max(0.0, float(start))       # Beginn in Sekunden (der Composer setzt es nie vor das Videoende)
         self.pages = paginate(self.entries, self.s["per_page"])
         self.page_seconds = float(self.s["page_seconds"])
-        self._cache, self._thumbs = {}, {}
+        self._cache, self._boxes = {}, {}
 
     @property
     def n_pages(self):
@@ -94,16 +98,14 @@ class Credits:
         return self.n_pages * self.page_seconds
 
     # ------------------------------------------------------------------ Zeichnen
-    def _thumb(self, ci):
-        if ci not in self._thumbs:
-            img = None
-            if self.thumb_fn is not None:
-                try:
-                    img = self.thumb_fn(ci)
-                except Exception:       # noqa: BLE001 - fehlendes Vorschaubild darf das Video nicht verhindern
-                    img = None
-            self._thumbs[ci] = img
-        return self._thumbs[ci]
+    def _thumb(self, ci, t=0.0):
+        """Bild des Clips zur Zeit t (Sekunden seit Beginn des Verzeichnisses) oder None."""
+        if self.thumb_fn is None:
+            return None
+        try:
+            return self.thumb_fn(ci, t)
+        except Exception:       # noqa: BLE001 - fehlendes Vorschaubild darf das Video nicht verhindern
+            return None
 
     @staticmethod
     def _fit_text(draw, text, max_w, px, minimum=9):
@@ -132,6 +134,7 @@ class Credits:
         img = Image.new("RGB", (W, H), BG)
         d = ImageDraw.Draw(img)
         entries = self.pages[k] if 0 <= k < len(self.pages) else []
+        boxes = self._boxes[k] = []                 # (Rahmen, Clip) der bewegten Vorschaubilder
         tpx = max(14, int(H * 0.062))
         title = self.s["title"] or ""
         if title:
@@ -163,14 +166,9 @@ class Credits:
                     th = min(ch * 0.62, cw * 9.0 / 16.0)
                     tw_ = th * 16.0 / 9.0
                     tx = x0 + (cw - tw_) / 2.0
-                    src = self._thumb(e["clip"])
                     box = [int(tx), int(y0), int(tx + tw_) - 1, int(y0 + th) - 1]
-                    if src is not None and src.size:
-                        tile = cp.fit_frame(np.ascontiguousarray(src), max(2, box[2] - box[0] + 1), max(2, box[3] - box[1] + 1), "cover")
-                        img.paste(Image.fromarray(np.ascontiguousarray(tile)), (box[0], box[1]))
-                    else:
-                        d.rectangle(box, fill=(22, 30, 42))
-                    d.rectangle(box, outline=(43, 58, 77))
+                    d.rectangle(box, fill=(22, 30, 42), outline=(43, 58, 77))
+                    boxes.append((box, e["clip"]))
                 ty = y0 + (th + ch * 0.05 if thumbs else 0)
                 base_px = ch * (0.11 if thumbs else 0.30)
                 text, font = self._fit_text(d, e["title"], cw, base_px)
@@ -202,6 +200,16 @@ class Credits:
         f = min(0.5, self.page_seconds / 4.0)
         a = min(1.0, tin / f, (self.page_seconds - tin) / f)
         page = self.page_frame(k)
+        boxes = self._boxes.get(k) or []
+        if boxes:                               # Vorschaubilder bewegen sich: jedes Bild frisch einsetzen
+            from PIL import Image
+            import compose as cp
+            page = page.copy()
+            for (x0, y0, x1, y1), ci in boxes:
+                src = self._thumb(ci, t)
+                if src is not None and getattr(src, "size", 0):
+                    w, h = max(2, x1 - x0 - 1), max(2, y1 - y0 - 1)
+                    page[y0 + 1:y0 + 1 + h, x0 + 1:x0 + 1 + w] = cp.fit_frame(np.ascontiguousarray(src), w, h, "cover")
         if a >= 1.0:
             return page
         return (page.astype(np.float32) * max(0.0, a) + 0.5).astype(np.uint8)

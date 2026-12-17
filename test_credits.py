@@ -15,9 +15,9 @@ def seg(ci, start):
     return cp.Seg(kind="clip", start=start, length=4, clip=ci)
 
 
-def thumb(ci):
+def thumb(ci, t=0.0):
     img = np.zeros((90, 160, 3), np.uint8)
-    img[...] = ((ci * 40) % 256, 200, 80)
+    img[...] = ((ci * 40) % 256, 200, 80 + min(100, int(t * 40)))
     return img
 
 
@@ -58,16 +58,18 @@ class TestCredits(unittest.TestCase):
                     f = c.page_frame(k)
                     self.assertEqual((f.shape, f.dtype), ((size[1], size[0], 3), np.uint8))
                     self.assertGreater(int(f.max()), 150)
-        c = crd.Credits(self.entries(2), (320, 180), {"thumbs": True}, thumb)
-        f = c.page_frame(0)
-        # Vorschaubild von Eintrag 1 (gruen=200) muss irgendwo sichtbar sein
-        self.assertTrue(((f[..., 1] == 200) & (f[..., 2] == 80)).sum() > 200)
-        c2 = crd.Credits(self.entries(2), (320, 180), {"thumbs": False}, thumb)
-        self.assertEqual(int(((c2.page_frame(0)[..., 1] == 200) & (c2.page_frame(0)[..., 2] == 80)).sum()), 0)
+        c = crd.Credits(self.entries(2), (320, 180), {"thumbs": True, "page_seconds": 6.0}, thumb)
+        f1, f2 = c.frame(1.5), c.frame(3.5)
+        green = lambda f: int((f[..., 1] == 200).sum())                         # noqa: E731
+        self.assertGreater(green(f1), 200)                                      # Vorschaubilder sichtbar
+        self.assertFalse(np.array_equal(f1, f2), "Vorschaubilder bewegen sich")
+        self.assertEqual(green(f1), green(f2))
+        c2 = crd.Credits(self.entries(2), (320, 180), {"thumbs": False, "page_seconds": 6.0}, thumb)
+        self.assertEqual(green(c2.frame(1.5)), 0)
 
     def test_lange_texte_und_kaputtes_thumb(self):
         e = [{"clip": 0, "title": "Sehr " * 40, "artist": "Kuenstler " * 30, "source": "https://example.com/" + "x" * 200}]
-        c = crd.Credits(e, (320, 180), {"links": True}, lambda ci: 1 / 0)
+        c = crd.Credits(e, (320, 180), {"links": True}, lambda ci, t=0: 1 / 0)
         f = c.page_frame(0)
         self.assertEqual(f.shape, (180, 320, 3))
 

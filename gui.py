@@ -830,13 +830,19 @@ class App:
         self.right_sf = right_sf = ScrollFrame(rw, 330, C["bg"])
         right_sf.grid(row=1, column=0, sticky="ns")
         self.rtab_frames, self.rtab_btns, self.rtab = {}, {}, None
-        for key, label in (("segment", "Segment"), ("effekte", "Effekte"), ("clip", "Clip"), ("ausgabe", "Ausgabe")):
+        for key, label in (("segment", "Segment"), ("effekte", "Effekte"), ("spuren", "Spuren"), ("clip", "Clip"), ("ausgabe", "Ausgabe")):
             self.rtab_frames[key] = tk.Frame(right_sf.inner, bg=C["bg"])
-            self.rtab_btns[key] = self._btn(tabs, label, lambda k=key: self.show_right_tab(k), w=78, bg=C["bg"])
+            self.rtab_btns[key] = self._btn(tabs, label, lambda k=key: self.show_right_tab(k), w=62, bg=C["bg"])
             self.rtab_btns[key].pack(side="left", padx=(0, 4))
         right = self.rtab_frames["segment"]
         self._build_seg_panel(right)
         right = self.rtab_frames["effekte"]
+        p, f = self._panel(right, "Segment-Effekte", edge=C["cyan"])
+        p.pack(fill="x", pady=(0, 8))
+        self._label(f, "Effekte des gewählten Clip-Segments (Segment in der Zeitleiste anklicken).", wraplength=270).pack(fill="x", pady=(0, 4))
+        self.fx_seg = FxEditor(self, f, self._seg_fx_list, self._fx_changed)
+        self.lst_fx, self.fx_type, self.fx_amount = self.fx_seg.lst, self.fx_seg.v_type, self.fx_seg.v_amount      # (Selbsttest)
+        right = self.rtab_frames["spuren"]
         p, f = self._panel(right, "05 Spur-Effekte", edge=C["green"])
         p.pack(fill="x", pady=(0, 8))
         self._label(f, "Effekte für eine ganze Spur oder das Gesamtbild (liegen über allen Segmenten der Spur; Treffer/Anker gelten für den gerade laufenden Clip).",
@@ -923,6 +929,7 @@ class App:
         self._check(f, "Vorschaubilder zeigen", self.cr_thumbs, self._cr_apply).pack(fill="x")
         self._check(f, "Quell-Link unter dem Namen", self.cr_links, self._cr_apply).pack(fill="x")
         self._check(f, "Auch Clips ohne Künstler nennen", self.cr_unknown, self._cr_apply).pack(fill="x")
+        self._btn(f, "Ans Liedende setzen", self.cr_to_song_end).pack(anchor="w", pady=(6, 0))
         self.lbl_cr = self._label(f, "", wraplength=250)
         self.lbl_cr.pack(fill="x", pady=(4, 0))
         self._cr_info()
@@ -1006,7 +1013,7 @@ class App:
         spb = 60.0 / self.bpm
         seg_end = max((s.end for s in self.segs), default=0.0) * spb
         base = max(2.0, self.song["dur"] - self.offset()) if self.song and self.song["dur"] else 32 * spb
-        return max(base, seg_end + self.credits_dur() + 2 * spb)
+        return max(base, max(seg_end, self.credits_end()) + 2 * spb)
 
     @property
     def clip(self):
@@ -1610,7 +1617,7 @@ class App:
     def play_end(self):
         """Ende der Wiedergabe: letztes Segment (ohne Segmente: Liedende)."""
         e = max((s.end for s in self.segs), default=0.0) * 60.0 / self.bpm
-        return e + self.credits_dur() if e > 0 else self.total_t()
+        return max(e, self.credits_end()) if e > 0 else self.total_t()
 
     def add_segment(self, ci, start=None, length=SEG_DEFAULT_BEATS):
         """Clip aus der Bibliothek als Segment hinten an die Video-Spur haengen (oder an `start`)."""
@@ -1895,9 +1902,6 @@ class App:
         self._spin(xy, self.s_py, 0, 100, 5, width=5, cmd=self._apply_seg, fmt="%.0f").pack(side="left", padx=(4, 0))
         self._label(lay, "Bild-in-Bild: Größe unter 100 % - im Programmfenster mit der Maus verschieben.", wraplength=270).grid(
             row=4, column=0, columnspan=2, sticky="w")
-        self._label(cf, "Beat-Effekte", dim=False, font=self.f_head).pack(fill="x", pady=(12, 3))
-        self.fx_seg = FxEditor(self, cf, self._seg_fx_list, self._fx_changed)
-        self.lst_fx, self.fx_type, self.fx_amount = self.fx_seg.lst, self.fx_seg.v_type, self.fx_seg.v_amount      # (Selbsttest)
 
         tf = self.seg_text_f = tk.Frame(body, bg=C["raised"])
         self._label(tf, "Text").pack(fill="x")
@@ -2694,6 +2698,7 @@ class App:
         y_vid = top + song_h + 2
         y_txt = y_vid + (n_tr - 1) * ov_h + vid_h + 4
         self._tl_items = []
+        self._tl_cr = None
         has_clip = False
         for tr in range(n_tr - 1, -1, -1):
             hv = vid_h if tr == 0 else ov_h
@@ -2758,10 +2763,12 @@ class App:
                 self._tl_items.append((x0, yv, x1, yb, idx))
         cdur = self.credits_dur()
         if cdur > 0:                                                     # Quellenverzeichnis hinter dem letzten Segment
-            vend = max((sg.end for sg in self.segs), default=0.0) * spb
-            xa, xb = X(vend), X(vend + cdur)
+            cs = self.credits_start()
+            xa, xb = X(cs), X(cs + cdur)
             yv = y_vid + (n_tr - 1) * ov_h
-            c.create_rectangle(xa, yv, xb, yv + vid_h - 2, fill=mix(C["green"], C["field"], 0.82), outline=mix(C["green"], C["field"], 0.5))
+            c.create_rectangle(xa, yv, xb, yv + vid_h - 2, fill=mix(C["green"], C["field"], 0.82), outline=mix(C["green"], C["field"], 0.5),
+                               width=2 if self._drag and self._drag.get("kind") == "credits" else 1)
+            self._tl_cr = (xa, yv, xb, yv + vid_h - 2)
             if xb - xa > 60:
                 c.create_text(xa + 6, yv + 9, anchor="w", font=self.f_small, fill=C["green"],
                               text="QUELLEN · %d Seite%s" % (self.credits_obj().n_pages, "" if self.credits_obj().n_pages == 1 else "n"))
@@ -2861,6 +2868,9 @@ class App:
             if x0 - 3 <= x <= x1 + 3 and y0 <= y <= y1:
                 wide = x1 - x0 > 24
                 return idx, ("l" if wide and x <= x0 + 7 else "r" if wide and x >= x1 - 7 else "m")
+        cr = getattr(self, "_tl_cr", None)
+        if cr and cr[0] <= x <= cr[2] and cr[1] <= y <= cr[3]:
+            return "cr", "m"                                    # Quellenverzeichnis (verschiebbar)
         return None, None
 
     def _tl_motion(self, e):
@@ -2912,6 +2922,10 @@ class App:
         ctrl, shift = bool(st & 0x4), bool(st & 0x1)
         self._band = self._loopdrag = None
         idx, zone = self._tl_hit(e.x, e.y)
+        if idx == "cr" and not ctrl and not shift:  # Quellenverzeichnis anfassen
+            self._was_playing = False
+            self._drag = dict(kind="credits", x=e.x, start=self.credits_start() * self.bpm / 60.0)
+            return
         if idx is not None:                         # Segment: auswaehlen, verschieben, umsortieren oder Laenge aendern
             self._was_playing = False
             if ctrl:                                # Strg+Klick: zur Auswahl hinzufuegen / entfernen
@@ -2978,6 +2992,13 @@ class App:
         step = (self._grid_step() / spb) if self.magnet_var.get() else 0.0625      # in Beats
         snap = lambda v: round(v / step) * step                                   # noqa: E731
         delta = (e.x - d["x"]) / W * vd / spb
+        if d["kind"] == "credits":
+            ve = self.video_end_t() / spb
+            self.credits["start"] = max(ve, snap(d["start"] + delta))
+            self._cr_cache = None
+            self._redraw_tl()
+            self._refresh_preview(force=True)
+            return
         if d["kind"] == "group":
             delta = max(snap(delta), -min(st for _, st in d["items"]))
             for sg, st0 in d["items"]:
@@ -3233,6 +3254,8 @@ class App:
         txt = ("%d Einträge auf %d Seite%s, +%s" % (n, pages, "" if pages == 1 else "n", fmt_time(pages * self.credits["page_seconds"]))
                if n else ("Noch kein Clip mit Künstler im Video (Künstler mit „Name / Künstler …“ eintragen)." if self.credits["on"]
                           else "Aus. Zeigt die benutzten Clips mit Titel und Künstler als letzte Seiten."))
+        if n:
+            txt += " Beginn: %s (in der Zeitleiste ziehen)" % fmt_time(self.credits_start())
         self.lbl_cr.configure(text=txt)
 
     def credits_obj(self, size=None):
@@ -3242,17 +3265,42 @@ class App:
             return None
         size = tuple(size or self.pv_size)
         key = (tuple((e["clip"], e["title"], e["artist"], e["source"]) for e in entries), tuple(sorted(self.credits.items())), size,
-               tuple((c.gen, c.ready, c.plan.anchor if c.plan else 0) for c in self.clips))
+               tuple((c.gen, c.ready, c.plan.anchor if c.plan else 0) for c in self.clips), round(self.credits_start(), 4))
         if self._cr_cache is None or self._cr_cache[0] != key:
-            def thumb(ci):
+            def thumb(ci, t=0.0):                           # bewegtes Vorschaubild: der Clip laeuft im Takt weiter
                 c = self.clips[ci]
-                return c.frames[min(c.plan.anchor, len(c.frames) - 1)] if c.ready else None
-            self._cr_cache = (key, crd.Credits(entries, size, self.credits, thumb))
+                if not c.ready:
+                    return None
+                return c.frames[min(c.plan.frame_at(t * self.bpm / 60.0), len(c.frames) - 1)]
+            self._cr_cache = (key, crd.Credits(entries, size, self.credits, thumb, self.credits_start()))
         return self._cr_cache[1]
 
     def credits_dur(self):
         cr = self.credits_obj()
         return cr.duration if cr is not None else 0.0
+
+    def video_end_t(self):
+        return max((sg.end for sg in self.segs), default=0.0) * 60.0 / self.bpm
+
+    def credits_start(self):
+        """Beginn des Quellenverzeichnisses in Sekunden: von Hand gesetzt, sonst am Ende des Liedes - nie vor dem Videoende."""
+        ve, st = self.video_end_t(), self.credits.get("start")
+        if st is None:
+            song_end = (self.song["dur"] - self.offset()) if self.song and self.song.get("dur") else 0.0
+            return max(ve, song_end)
+        return max(ve, st * 60.0 / self.bpm)
+
+    def credits_end(self):
+        """Ende des Verzeichnisses (0, wenn keins angezeigt wird)."""
+        d = self.credits_dur()
+        return self.credits_start() + d if d > 0 else 0.0
+
+    def cr_to_song_end(self):
+        """Verzeichnis wieder automatisch ans Liedende setzen."""
+        self.credits["start"] = None
+        self._cr_cache = None
+        self._redraw_tl()
+        self._refresh_preview(force=True)
 
     def _fade(self):
         try:
@@ -3895,7 +3943,7 @@ class App:
         onsets, bar_beats = list(self._onsets_beats()), self.bar
         track_fx = {k: [dict(e) for e in v] for k, v in self.track_fx.items()}
         cr_entries = self._cr_entries() if segs else []
-        cr_spec = {"entries": cr_entries, "settings": dict(self.credits)} if cr_entries else None
+        cr_spec = {"entries": cr_entries, "settings": dict(self.credits), "start": self.credits_start()} if cr_entries else None
 
         def work():
             def prog(k, total):
@@ -5144,11 +5192,34 @@ def selftest(app, ffmpeg_out):
     app._cr_apply()
     cr17 = app.credits_obj()
     assert cr17 is not None and len(cr17.entries) == n_art and cr17.n_pages == -(-n_art // 2), (len(cr17.entries), n_art)
-    assert abs(app.credits_dur() - 3.0 * cr17.n_pages) < 1e-9 and abs(app.play_end() - vend17 - app.credits_dur()) < 1e-6, "Dauer inkl. Verzeichnis"
+    song_end17 = (app.song["dur"] - app.offset()) if app.song else 0.0
+    assert abs(app.credits_dur() - 3.0 * cr17.n_pages) < 1e-9, "Dauer"
+    assert abs(app.credits_start() - max(vend17, song_end17)) < 1e-9 and abs(cr17.start_t - app.credits_start()) < 1e-9, "Beginn automatisch am Liedende"
+    assert abs(app.play_end() - app.credits_start() - app.credits_dur()) < 1e-6, "Ende = Beginn + Dauer"
+    app.credits["start"] = (vend17 + 2.0) / spb17
+    assert abs(app.credits_start() - (vend17 + 2.0)) < 1e-6, "Beginn von Hand"
+    app.credits["start"] = 0.0
+    assert abs(app.credits_start() - vend17) < 1e-9, "nie vor dem Videoende"
+    app.credits["start"] = None
+    app._redraw_tl()
+    app.root.update()
+    xa17, ya17, xb17, yb17 = app._tl_cr
+    assert app._tl_hit((xa17 + xb17) / 2, (ya17 + yb17) / 2) == ("cr", "m"), "Verzeichnis in der Zeitleiste anfassbar"
+    app.credits["start"] = vend17 / spb17                      # ans Videoende ziehen und dann nach rechts verschieben
+    app._redraw_tl()
+    xa17, ya17, xb17, yb17 = app._tl_cr
+    ev = lambda x: types.SimpleNamespace(x=x, y=(ya17 + yb17) / 2, state=0)       # noqa: E731
+    app._tl_press(ev((xa17 + xb17) / 2))
+    assert app._drag and app._drag["kind"] == "credits"
+    app._tl_drag(ev((xa17 + xb17) / 2 + 80))
+    app._tl_release(ev((xa17 + xb17) / 2 + 80))
+    assert app.credits["start"] > vend17 / spb17 + 0.5 and app.credits_start() > vend17, "Verzeichnis per Maus verschoben"
+    app.cr_to_song_end()
+    assert app.credits["start"] is None
     assert "%d Einträge" % n_art in app.lbl_cr.cget("text"), app.lbl_cr.cget("text")
     assert app.total_t() >= app.play_end()
     img_v = app._render_program(vend17 - 0.2, (320, 180))
-    img_c = app._render_program(vend17 + 1.5, (320, 180))
+    img_c = app._render_program(app.credits_start() + 1.5, (320, 180))
     assert img_c.shape == (180, 320, 3) and abs(int(img_c.mean()) - int(img_v.mean())) > 0 and int((img_c > 200).all(axis=2).sum()) > 30, "Seite mit Text in der Vorschau"
     assert app.cr_title.get() == "Quellen"
     app._redraw_tl()
