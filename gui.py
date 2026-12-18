@@ -27,6 +27,7 @@ import clipedit
 import clipinfo
 import compose as cp
 import credits as crd
+import creditsedit
 import e621ui
 import dnd
 import effects as fxm
@@ -929,7 +930,8 @@ class App:
         self._check(f, "Vorschaubilder zeigen", self.cr_thumbs, self._cr_apply).pack(fill="x")
         self._check(f, "Quell-Link unter dem Namen", self.cr_links, self._cr_apply).pack(fill="x")
         self._check(f, "Auch Clips ohne Künstler nennen", self.cr_unknown, self._cr_apply).pack(fill="x")
-        self._btn(f, "Ans Liedende setzen", self.cr_to_song_end).pack(anchor="w", pady=(6, 0))
+        self._btn(f, "Seiten bearbeiten …", self.open_credits_editor, primary=True).pack(anchor="w", pady=(6, 0))
+        self._btn(f, "Ans Liedende setzen", self.cr_to_song_end).pack(anchor="w", pady=(4, 0))
         self.lbl_cr = self._label(f, "", wraplength=250)
         self.lbl_cr.pack(fill="x", pady=(4, 0))
         self._cr_info()
@@ -3244,7 +3246,7 @@ class App:
             self._refresh_preview(force=True)
 
     def _cr_entries(self):
-        return crd.collect_entries(self.clips, self.segs, self.credits["unknown"]) if self.credits["on"] else []
+        return crd.collect_entries(self.clips, self.segs, self.credits["unknown"], self.credits.get("order")) if self.credits["on"] else []
 
     def _cr_info(self):
         if not hasattr(self, "lbl_cr"):
@@ -3267,13 +3269,31 @@ class App:
         key = (tuple((e["clip"], e["title"], e["artist"], e["source"]) for e in entries), tuple(sorted(self.credits.items())), size,
                tuple((c.gen, c.ready, c.plan.anchor if c.plan else 0) for c in self.clips), round(self.credits_start(), 4))
         if self._cr_cache is None or self._cr_cache[0] != key:
-            def thumb(ci, t=0.0):                           # bewegtes Vorschaubild: der Clip laeuft im Takt weiter
-                c = self.clips[ci]
-                if not c.ready:
-                    return None
-                return c.frames[min(c.plan.frame_at(t * self.bpm / 60.0), len(c.frames) - 1)]
-            self._cr_cache = (key, crd.Credits(entries, size, self.credits, thumb, self.credits_start()))
+            self._cr_cache = (key, crd.Credits(entries, size, self.credits, self._cr_thumb, self.credits_start()))
         return self._cr_cache[1]
+
+    def _cr_thumb(self, ci, t=0.0):
+        """Bewegtes Vorschaubild fuer das Quellenverzeichnis: der Clip laeuft im Takt weiter."""
+        c = self.clips[ci]
+        if not c.ready:
+            return None
+        return c.frames[min(c.plan.frame_at(t * self.bpm / 60.0), len(c.frames) - 1)]
+
+    def open_credits_editor(self):
+        """Bearbeitungsfenster fuer das Quellenverzeichnis (schaltet es bei Bedarf ein)."""
+        if not self.cr_on.get():
+            self.cr_on.set(True)
+            self._cr_apply()
+        if not self._cr_entries():
+            self.set_status("Noch kein Clip mit Künstler im Video – Künstler über „Name / Künstler …“ eintragen.", warn=True)
+            return None
+        ed = getattr(self, "credits_win", None)
+        if ed is not None and ed.win.winfo_exists():
+            ed.win.lift()
+            ed.refresh()
+            return ed
+        self.credits_win = creditsedit.CreditsEditor(self, C)
+        return self.credits_win
 
     def credits_dur(self):
         cr = self.credits_obj()
@@ -5318,6 +5338,67 @@ def selftest(app, ffmpeg_out):
     dlg.close()
     app.clip_info_fn = app.clip_info_dialog
     app.ask_clip_info.set(False)
+
+    # ---- 19) Quellenverzeichnis bearbeiten: Seiten, Plaetze tauschen, auf andere Seite setzen, Reihenfolge im Projekt/Undo
+    for i, c in enumerate(app.clips):
+        c.title, c.artist, c.credit = "Clip %d" % i, "Zeichner %d" % i, True
+    app.segs = [cp.Seg(kind="clip", clip=i, start=4 * i, length=4) for i in range(len(app.clips))]
+    app.credits["order"] = []
+    app.cr_on.set(False)
+    app._cr_apply()
+    app.cr_per.set("2")
+    app.cr_secs.set("3.0")
+    ed = app.open_credits_editor()
+    assert ed is not None and app.cr_on.get() and app.open_credits_editor() is ed, "Editor oeffnet (ein Fenster)"
+    n19 = len(app.clips)
+    ents = ed.entries()
+    assert len(ents) == n19 and ed.cr.n_pages == -(-n19 // 2) and "Seite 1 von" in ed.lbl_page.cget("text")
+    app._undo_tick(force=True)
+    k0, k1 = ents[0]["key"], ents[1]["key"]
+    cells = ed.cr.cells(2)
+    ev19 = lambda x, y: types.SimpleNamespace(x=x, y=y, x_root=0, y_root=0)       # noqa: E731
+    ed._press(ev19(cells[0][0] + 5, cells[0][1] + 5))
+    assert ed.sel == 0
+    ed._motion(ev19(cells[1][0] + 20, cells[1][1] + 20))
+    ed._release(ev19(cells[1][0] + 20, cells[1][1] + 20))
+    now = ed.entries()
+    assert (now[0]["key"], now[1]["key"]) == (k1, k0) and app.credits["order"][:2] == [k1, k0], "Ziehen tauscht die Plaetze"
+    assert [e["key"] for e in app.credits_obj().entries[:2]] == [k1, k0], "Vorschau/Export folgen der Reihenfolge"
+    assert app.project_dict()["credits"]["order"][:2] == [k1, k0], "Reihenfolge im Projekt"
+    app._undo_tick(force=True)
+    assert app.undo() and ed.entries()[0]["key"] == k0, "Undo der Reihenfolge"
+    ed.refresh()
+    assert app.redo() and ed.entries()[0]["key"] == k1
+    ed.refresh()
+    if ed.cr.n_pages >= 2:
+        ed.goto(0)
+        ed.sel = 0
+        moved = ed.entries()[0]["key"]
+        ed.page_move(1)
+        assert ed.page == 1 and ed.entries()[min(n19 - 1, 3)]["key"] == moved and ed.sel is not None, "auf die naechste Seite setzen"
+        ed.shift(-1)
+        assert ed.entries()[min(n19 - 1, 3) - 1]["key"] == moved, "einen Platz fruehner"
+        ed.goto(1)
+        ed._press(ev19(*(lambda c_: (c_[0] + 5, c_[1] + 5))(ed.cr.cells(len(ed.cr.pages[1]))[0])))
+        src_key = ed.entries()[ed.gidx(0)]["key"]
+        ed.move_to_page_end(ed.gidx(0), 0)
+        assert ed.page == 0 and ed.entries()[1]["key"] == src_key, "auf Seite 1 ans Ende"
+    ed.sel = 0
+    nb = len(ed.entries())
+    ed.hide_sel()
+    assert len(ed.entries()) == nb - 1, "Nicht nennen"
+    app.clips[ents[0]["clip"]].credit = True
+    seen19 = []
+    app.clip_info_fn = lambda c, pos, total, allow_skip=True: (seen19.append((c.name, allow_skip)), "ok")[1]
+    ed.refresh()
+    ed.sel = 0
+    assert ed.edit_info() == "ok" and seen19 and seen19[0][1] is False, "Name/Kuenstler aus dem Editor"
+    app.clip_info_fn = app.clip_info_dialog
+    ed.reset_order()
+    assert app.credits["order"] == []
+    ed.close()
+    app.cr_on.set(False)
+    app._cr_apply()
 
     # ---- 12) Updates: Release finden, Dialog, Pruefsumme, Installation anstossen (ohne echtes Netz)
     import hashlib

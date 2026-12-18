@@ -1,5 +1,8 @@
 Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei. Wer 3.6.1 oder neuer hat: *Updates* im Kopf des Fensters.
 
+**Neu in 3.9.2 - Bearbeitungsfenster für das Quellenverzeichnis**
+- Neues Fenster mit Seitenauswahl: Clips per Maus auf andere Plätze oder andere Seiten ziehen, Namen ändern, Clips ausnehmen, Clips pro Seite einstellen. Reihenfolge wird im Projekt gespeichert.
+
 **Neu in 3.9.1 - Quellen am Liedende, verschiebbar, bewegte Bilder; rechte Spalte aufgeteilt**
 - Das Quellenverzeichnis beginnt automatisch am Ende des Liedes und lässt sich in der Zeitleiste verschieben; die Vorschaubilder laufen im Takt.
 - Rechte Spalte in fünf Reiter geteilt (Segment, Effekte, Spuren, Clip, Ausgabe) statt einer langen Liste.

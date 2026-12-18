@@ -36,6 +36,29 @@ class TestCredits(unittest.TestCase):
         self.assertEqual([x["clip"] for x in e], [2, 0, 1])      # d: credit=False, e: unbenutzt
         self.assertEqual(crd.collect_entries(clips, []), [])
 
+    def test_reihenfolge_von_hand(self):
+        clips = [clip("a.gif", "X"), clip("b.gif", "Y"), clip("c.gif", "Z")]
+        segs = [seg(0, 0), seg(1, 4), seg(2, 8)]
+        e = crd.collect_entries(clips, segs)
+        self.assertEqual([x["key"] for x in e], ["a.gif", "b.gif", "c.gif"])
+        e = crd.collect_entries(clips, segs, order=["c.gif", "a.gif"])
+        self.assertEqual([x["clip"] for x in e], [2, 0, 1])                  # genannte zuerst, Rest in Auftrittsreihenfolge
+        e = crd.collect_entries(clips, segs, order=["fehlt.gif", "b.gif"])
+        self.assertEqual([x["clip"] for x in e], [1, 0, 2])
+        self.assertEqual(crd.clean_settings({"order": ["x", 5]})["order"], ["x", "5"])
+        self.assertEqual(crd.clean_settings({"order": "x"})["order"], [])
+
+    def test_zellen(self):
+        c = crd.Credits(self.entries(6), (320, 180), {"per_page": 6}, thumb)
+        cells = c.cells(6)
+        self.assertEqual(len(cells), 6)
+        self.assertEqual(len({(round(x), round(y)) for x, y, _, _ in cells}), 6)
+        for x, y, w, h in cells:
+            self.assertTrue(0 <= x and x + w <= 320 and 0 <= y and y + h <= 180)
+        part = c.cells(2)                                                    # Teilseite: gleiches Raster, Zeile mittig
+        self.assertEqual(len(part), 2)
+        self.assertEqual(part[0][2:], cells[0][2:])
+
     def test_paginate_grid(self):
         self.assertEqual([len(p) for p in crd.paginate(self.entries(13), 6)], [6, 6, 1])
         self.assertEqual(crd.paginate([], 6), [])

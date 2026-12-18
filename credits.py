@@ -10,7 +10,7 @@ import os
 import numpy as np
 
 DEFAULTS = {"on": False, "title": "Quellen", "per_page": 6, "page_seconds": 5.0, "thumbs": True, "links": False, "unknown": False,
-            "start": None}       # Beginn in Beats; None = automatisch am Ende des Liedes (bzw. hinter dem letzten Segment)
+            "start": None, "order": []}       # Beginn in Beats; None = automatisch am Ende des Liedes (bzw. hinter dem letzten Segment)
 BG = (10, 14, 20)
 TITLE_COLOR = (230, 237, 243)
 ARTIST_COLOR = (150, 175, 200)
@@ -28,6 +28,8 @@ def clean_settings(d):
             v = d.get(key)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 out[key] = conv(min(hi, max(lo, v)))
+        od = d.get("order")
+        out["order"] = [str(k) for k in od[:500]] if isinstance(od, (list, tuple)) else []
         st = d.get("start")
         out["start"] = float(st) if isinstance(st, (int, float)) and not isinstance(st, bool) and st >= 0 else None
         for key in ("thumbs", "links", "unknown"):
@@ -35,18 +37,25 @@ def clean_settings(d):
     return out
 
 
-def collect_entries(clips, segs, unknown=False):
+def entry_key(c):
+    """Stabile Kennung eines Clips fuer die von Hand gesetzte Reihenfolge (Pfad, sonst Dateiname)."""
+    return str(getattr(c, "path", None) or c.name)
+
+
+def collect_entries(clips, segs, unknown=False, order=None):
     """Eintraege fuer das Verzeichnis: die in der Zeitleiste benutzten Clips (jeder einmal) in der Reihenfolge ihres ersten Auftritts.
 
     clips: Objekte mit name/title/artist/source/credit; Clips mit credit=False fehlen; ohne Kuenstler nur mit unknown=True.
-    Rueckgabe: [{clip, title, artist, source}]
+    order: Liste von entry_key() - von Hand gesetzte Reihenfolge; Clips darin zuerst (in dieser Reihenfolge), alle anderen danach.
+    Rueckgabe: [{clip, key, title, artist, source}]
     """
     first = {}
     for s in segs:
         if getattr(s, "kind", "") == "clip" and 0 <= s.clip < len(clips):
             first[s.clip] = min(first.get(s.clip, float("inf")), s.start)
     out = []
-    for ci in sorted(first, key=lambda i: (first[i], i)):
+    pos = {k: n for n, k in enumerate(order or [])}
+    for ci in sorted(first, key=lambda i: (pos.get(entry_key(clips[i]), len(pos)), first[i], i)):
         c = clips[ci]
         if not getattr(c, "credit", True):
             continue
@@ -54,7 +63,7 @@ def collect_entries(clips, segs, unknown=False):
         if not artist and not unknown:
             continue
         title = (getattr(c, "title", "") or "").strip() or os.path.splitext(c.name)[0]
-        out.append({"clip": ci, "title": title, "artist": artist, "source": (getattr(c, "source", "") or "").strip()})
+        out.append({"clip": ci, "key": entry_key(c), "title": title, "artist": artist, "source": (getattr(c, "source", "") or "").strip()})
     return out
 
 
@@ -124,6 +133,26 @@ class Credits:
             text += "…"
         return text, font
 
+    def cells(self, n):
+        """Platz fuer n Eintraege einer Seite: Liste (x0, y0, Breite, Hoehe) in Bildpunkten. Das Raster richtet sich nach der vollen Seite."""
+        W, H = self.size
+        per = self.s["per_page"]
+        if self.s["thumbs"]:
+            cols, rows_full = grid_for(per, W, H)
+        else:
+            cols = 1 if W < H else min(2, per)
+            rows_full = int(math.ceil(per / cols))
+        top, bottom = int(H * 0.20), int(H * 0.93)
+        mx, gap = int(W * 0.06), max(6, int(min(W, H) * 0.035))
+        cw = (W - 2 * mx - (cols - 1) * gap) / cols
+        ch = (bottom - top - (rows_full - 1) * gap) / rows_full
+        out = []
+        for idx in range(n):
+            r, c = divmod(idx, cols)
+            in_row = min(cols, n - r * cols)
+            out.append((mx + (cols - in_row) * (cw + gap) / 2.0 + c * (cw + gap), top + r * (ch + gap), cw, ch))     # unvollstaendige Zeile mittig
+        return out
+
     def page_frame(self, k):
         """Seite k (0-basiert) als (H, W, 3) uint8."""
         if k in self._cache:
@@ -145,22 +174,8 @@ class Credits:
             d.rectangle([(W - bw) // 2, int(H * 0.055 + tpx * 1.45), (W + bw) // 2, int(H * 0.055 + tpx * 1.45) + max(2, H // 180)], fill=ACCENT)
         n = len(entries)
         if n:
-            thumbs, per = self.s["thumbs"], self.s["per_page"]
-            if thumbs:
-                cols, rows_full = grid_for(per, W, H)                           # Raster nach der vollen Seite: alle Seiten gleich aufgebaut
-            else:
-                cols = 1 if W < H else min(2, per)
-                rows_full = int(math.ceil(per / cols))
-            top, bottom = int(H * 0.20), int(H * 0.93)
-            mx, gap = int(W * 0.06), max(6, int(min(W, H) * 0.035))
-            cw = (W - 2 * mx - (cols - 1) * gap) / cols
-            ch = (bottom - top - (rows_full - 1) * gap) / rows_full
-            y_base = top
-            for idx, e in enumerate(entries):
-                r, c = divmod(idx, cols)
-                in_row = min(cols, n - r * cols)
-                x0 = mx + (cols - in_row) * (cw + gap) / 2.0 + c * (cw + gap)          # unvollstaendige Zeile mittig
-                y0 = y_base + r * (ch + gap)
+            thumbs = self.s["thumbs"]
+            for e, (x0, y0, cw, ch) in zip(entries, self.cells(n)):
                 th = 0
                 if thumbs:
                     th = min(ch * 0.62, cw * 9.0 / 16.0)
@@ -199,6 +214,10 @@ class Credits:
         tin = t - k * self.page_seconds
         f = min(0.5, self.page_seconds / 4.0)
         a = min(1.0, tin / f, (self.page_seconds - tin) / f)
+        return self.page_at(k, t, a)
+
+    def page_at(self, k, t=0.0, a=1.0):
+        """Seite k mit den zur Zeit t laufenden Vorschaubildern, Helligkeit a (0..1)."""
         page = self.page_frame(k)
         boxes = self._boxes.get(k) or []
         if boxes:                               # Vorschaubilder bewegen sich: jedes Bild frisch einsetzen
