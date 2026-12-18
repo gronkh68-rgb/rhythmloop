@@ -42,6 +42,9 @@ Windows meldet beim ersten Start evtl. „Unbekannter Herausgeber“ (SmartScree
 - **Dateien ins Fenster ziehen** (Windows): Videos/GIFs → Clips, Audio → Lied, `.rlp` → Projekt öffnen.
 - **Automatische Sicherung:** alle 30 s (nur bei ungespeicherten Änderungen) nach `%APPDATA%\RhythmLoop\autosave.rlp`. Nach einem Absturz fragt das Programm beim nächsten Start, ob es wiederherstellen soll; Speichern und normales Beenden löschen die Sicherung.
 
+## Neu in 3.9.4: Skalierung und Bildausschnitt im Quellen-Editor
+Die Vorschau im Quellen-Editor passt sich der Fenstergröße an. Im Modus „Bild im Kasten verschieben“ lässt sich der Bildausschnitt jedes Clips ziehen, per Mausrad zoomen und zurücksetzen; er wird im Projekt gespeichert und im Video verwendet.
+
 ## Neu in 3.9.2: Bearbeitungsfenster für das Quellenverzeichnis
 
 - *Ausgabe → Quellenverzeichnis → Seiten bearbeiten …* öffnet ein Fenster mit **Seitenauswahl** (z. B. Seite 1 mit 6 Bildern), das genau so aussieht wie im Video (die Clips laufen). Einen Clip anklicken und auf einen anderen **Platz ziehen** tauscht die beiden; auf eine **Seitenzahl** gezogen landet er am Ende dieser Seite. Dazu: *Früher/Später*, *Eine Seite zurück/weiter*, *Name / Künstler …*, *Nicht nennen*, *Clips pro Seite*, *Automatische Reihenfolge*. Die Reihenfolge wird im Projekt gespeichert und lässt sich rückgängig machen. Auch in der Web-Version.

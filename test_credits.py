@@ -48,6 +48,26 @@ class TestCredits(unittest.TestCase):
         self.assertEqual(crd.clean_settings({"order": ["x", 5]})["order"], ["x", "5"])
         self.assertEqual(crd.clean_settings({"order": "x"})["order"], [])
 
+    def test_bildausschnitt(self):
+        src = np.zeros((90, 160, 3), np.uint8)
+        src[:, :80] = (255, 0, 0)
+        src[:, 80:] = (0, 0, 255)
+        mid = crd.crop_view(src, 64, 36, None)
+        self.assertEqual(mid.shape, (36, 64, 3))
+        left = crd.crop_view(src, 64, 36, (0.0, 0.5, 2.0))          # nach links geschoben und vergroessert: nur Rot
+        right = crd.crop_view(src, 64, 36, (1.0, 0.5, 2.0))
+        self.assertTrue((left[..., 0] > 200).all() and (right[..., 2] > 200).all())
+        self.assertGreater(int((mid[..., 0] > 200).sum()), 100)
+        self.assertGreater(int((mid[..., 2] > 200).sum()), 100)
+        self.assertEqual(crd.clamp_view(("x", 1, 1)), (0.5, 0.5, 1.0))
+        self.assertEqual(crd.clamp_view((2, -1, 9)), (1.0, 0.0, 4.0))
+        fw, fh = crd.view_fracs(160, 90, 64, 36, 2.0)
+        self.assertAlmostEqual(fw, 0.5)
+        self.assertAlmostEqual(fh, 0.5)
+        fw, fh = crd.view_fracs(90, 160, 64, 36, 1.0)               # Hochkant-Quelle im Querformat-Kasten: Breite voll
+        self.assertEqual(fw, 1.0)
+        self.assertLess(fh, 1.0)
+
     def test_zellen(self):
         c = crd.Credits(self.entries(6), (320, 180), {"per_page": 6}, thumb)
         cells = c.cells(6)

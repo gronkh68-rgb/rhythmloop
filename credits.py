@@ -63,7 +63,8 @@ def collect_entries(clips, segs, unknown=False, order=None):
         if not artist and not unknown:
             continue
         title = (getattr(c, "title", "") or "").strip() or os.path.splitext(c.name)[0]
-        out.append({"clip": ci, "key": entry_key(c), "title": title, "artist": artist, "source": (getattr(c, "source", "") or "").strip()})
+        out.append({"clip": ci, "key": entry_key(c), "title": title, "artist": artist, "source": (getattr(c, "source", "") or "").strip(),
+                    "view": clamp_view((getattr(c, "cfx", 0.5), getattr(c, "cfy", 0.5), getattr(c, "czoom", 1.0)))})
     return out
 
 
@@ -77,6 +78,37 @@ def grid_for(n, W, H):
     n = max(1, n)
     cols = min(n, max(1, int(round(math.sqrt(n * (W / float(H)) * 0.9)))))
     return cols, int(math.ceil(n / cols))
+
+
+def clamp_view(view):
+    """(fx, fy, zoom): Bildmitte 0..1 und Vergroesserung 1..4 (Standard: Mitte, 1x)."""
+    try:
+        fx, fy, z = (float(v) for v in view)
+    except (TypeError, ValueError):
+        return (0.5, 0.5, 1.0)
+    return (min(1.0, max(0.0, fx)), min(1.0, max(0.0, fy)), min(4.0, max(1.0, z)))
+
+
+def view_fracs(sw, sh, w, h, zoom=1.0):
+    """Anteil des Quellbildes (Breite, Hoehe), der in einen w x h grossen Kasten passt (cover, mit Zoom)."""
+    zoom = max(1.0, zoom)
+    if sw * h > sh * w:         # Quelle breiter als der Kasten: Hoehe voll
+        fh = 1.0 / zoom
+        return min(1.0, fh * sh * w / (h * sw)), fh
+    fw = 1.0 / zoom
+    return fw, min(1.0, fw * sw * h / (w * sh))
+
+
+def crop_view(src, w, h, view=None):
+    """Ausschnitt des Bildes src fuer einen Kasten w x h: Fuellen (cover), verschoben und vergroessert nach view = (fx, fy, zoom)."""
+    import compose as cp
+    fx, fy, z = clamp_view(view or (0.5, 0.5, 1.0))
+    sh, sw = src.shape[:2]
+    fw, fh = view_fracs(sw, sh, w, h, z)
+    vw, vh = max(2, int(round(fw * sw))), max(2, int(round(fh * sh)))
+    x0 = int(round(min(max(fx * sw - vw / 2.0, 0), sw - vw)))
+    y0 = int(round(min(max(fy * sh - vh / 2.0, 0), sh - vh)))
+    return cp.fit_frame(np.ascontiguousarray(src[y0:y0 + vh, x0:x0 + vw]), w, h, "cover")
 
 
 def _short_link(url, limit=44):
@@ -183,7 +215,7 @@ class Credits:
                     tx = x0 + (cw - tw_) / 2.0
                     box = [int(tx), int(y0), int(tx + tw_) - 1, int(y0 + th) - 1]
                     d.rectangle(box, fill=(22, 30, 42), outline=(43, 58, 77))
-                    boxes.append((box, e["clip"]))
+                    boxes.append((box, e["clip"], e.get("view")))
                 ty = y0 + (th + ch * 0.05 if thumbs else 0)
                 base_px = ch * (0.11 if thumbs else 0.30)
                 text, font = self._fit_text(d, e["title"], cw, base_px)
@@ -224,11 +256,11 @@ class Credits:
             from PIL import Image
             import compose as cp
             page = page.copy()
-            for (x0, y0, x1, y1), ci in boxes:
+            for (x0, y0, x1, y1), ci, view in boxes:
                 src = self._thumb(ci, t)
                 if src is not None and getattr(src, "size", 0):
                     w, h = max(2, x1 - x0 - 1), max(2, y1 - y0 - 1)
-                    page[y0 + 1:y0 + 1 + h, x0 + 1:x0 + 1 + w] = cp.fit_frame(np.ascontiguousarray(src), w, h, "cover")
+                    page[y0 + 1:y0 + 1 + h, x0 + 1:x0 + 1 + w] = crop_view(src, w, h, view)
         if a >= 1.0:
             return page
         return (page.astype(np.float32) * max(0.0, a) + 0.5).astype(np.uint8)

@@ -273,6 +273,7 @@ class Clip:
         self.shift = 0.0
         self.ref = "grid"           # "grid" = BPM-Raster, "bass" = Bass-Hits des Liedes
         self.auto_mode = "balanced"  # Ziel der Automatik: balanced / bar / hits / tempo
+        self.cfx, self.cfy, self.czoom = 0.5, 0.5, 1.0        # Bildausschnitt im Quellenverzeichnis (Mitte x/y, Zoom)
         self.title, self.artist, self.source, self.credit = "", "", "", True      # Anzeigename, Kuenstler/Autor, Quelle (Link), im Quellenverzeichnis nennen
         self.trim = None            # von Hand zugeschnittener Loop-Bereich (Anfang, Laenge in Frames) oder None = automatisch erkannt
         self.auto_ana = None        # Analyse mit dem automatisch erkannten Loop (Grundlage fuer 'Loop automatisch' im Clip-Editor)
@@ -3089,7 +3090,7 @@ class App:
         """
         clips = [(c, dict(bpl=c.bpl, bpl_auto=c.bpl_auto, anchor=c.anchor, snap=c.snap, pingpong=c.pingpong,
                           reverse=c.reverse, shift=c.shift, ref=c.ref, auto_mode=c.auto_mode, trim=c.trim,
-                          title=c.title, artist=c.artist, source=c.source, credit=c.credit,
+                          title=c.title, artist=c.artist, source=c.source, credit=c.credit, cfx=c.cfx, cfy=c.cfy, czoom=c.czoom,
                           **(dict(ana=c.ana, frames=c.frames) if c.ready else {}))) for c in self.clips]
         segs = [s.to_dict() for s in self.segs]
         vars_ = dict(bpm=round(self.bpm, 3), adj=round(self.offset_adj, 4), vol=round(self._vol() * 100.0, 1),
@@ -3098,7 +3099,7 @@ class App:
                      cr=json.dumps(self._cr_read(), sort_keys=True))
         sig = (tuple(id(c) for c, _ in clips),
                tuple((p["bpl_auto"], None if p["bpl_auto"] else p["bpl"], p["anchor"], p["snap"], p["pingpong"], p["reverse"],
-                      p["shift"], p["ref"], p["auto_mode"], p["trim"], p["title"], p["artist"], p["source"], p["credit"]) for _, p in clips),
+                      p["shift"], p["ref"], p["auto_mode"], p["trim"], p["title"], p["artist"], p["source"], p["credit"], p["cfx"], p["cfy"], p["czoom"]) for _, p in clips),
                tuple(tuple(sorted(d.items())) for d in segs), tuple(sorted(vars_.items())))
         return {"sig": sig, "clips": clips, "segs": segs, "vars": vars_}
 
@@ -3266,7 +3267,7 @@ class App:
         if not entries:
             return None
         size = tuple(size or self.pv_size)
-        key = (tuple((e["clip"], e["title"], e["artist"], e["source"]) for e in entries), tuple(sorted(self.credits.items())), size,
+        key = (tuple((e["clip"], e["title"], e["artist"], e["source"], e["view"]) for e in entries), tuple(sorted(self.credits.items())), size,
                tuple((c.gen, c.ready, c.plan.anchor if c.plan else 0) for c in self.clips), round(self.credits_start(), 4))
         if self._cr_cache is None or self._cr_cache[0] != key:
             self._cr_cache = (key, crd.Credits(entries, size, self.credits, self._cr_thumb, self.credits_start()))
@@ -3349,7 +3350,8 @@ class App:
             "clips": [{**entry(c.path), "bpl": c.bpl, "bpl_auto": c.bpl_auto, "anchor": c.anchor, "snap": c.snap,
                        "pingpong": c.pingpong, "reverse": c.reverse, "shift": c.shift, "ref": c.ref,
                        "auto_mode": c.auto_mode, "trim": list(c.trim) if c.trim else None,
-                       "title": c.title, "artist": c.artist, "source": c.source, "credit": c.credit} for c in self.clips],
+                       "title": c.title, "artist": c.artist, "source": c.source, "credit": c.credit,
+                       "cview": [round(c.cfx, 4), round(c.cfy, 4), round(c.czoom, 3)]} for c in self.clips],
             "segments": [sg.to_dict() for sg in self.segs],
             "selected": self.sel, "selected_seg": self.sel_seg,
             "loop": {"a": self.loop_a, "b": self.loop_b, "on": bool(self.loop_var.get())},
@@ -3824,6 +3826,7 @@ class App:
             c.ref = pick(e.get("ref"), REF_LABELS, "grid")
             c.auto_mode = pick(e.get("auto_mode"), rl.SUGGEST_MODES, "balanced")
             clipinfo.apply_info(c, e.get("title"), e.get("artist"), e.get("source"), e.get("credit", True))
+            c.cfx, c.cfy, c.czoom = crd.clamp_view(e.get("cview"))
             tr = e.get("trim")
             c.trim = (int(tr[0]), int(tr[1])) if isinstance(tr, list) and len(tr) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in tr) \
                 and tr[0] >= 0 and tr[1] >= 1 else None
@@ -5383,6 +5386,27 @@ def selftest(app, ffmpeg_out):
         src_key = ed.entries()[ed.gidx(0)]["key"]
         ed.move_to_page_end(ed.gidx(0), 0)
         assert ed.page == 0 and ed.entries()[1]["key"] == src_key, "auf Seite 1 ans Ende"
+    # Bild im Kasten verschieben / vergroessern
+    ed.goto(0)
+    ed.mode.set("pan")
+    cell0 = ed.cr.cells(len(ed.cr.pages[0]))[0]
+    e0 = ed.entries()[0]
+    c0_ = app.clips[e0["clip"]]
+    assert c0_.czoom == 1.0
+    ed._wheel(ev19(cell0[0] + 8, cell0[1] + 8), 1)
+    assert abs(c0_.czoom - 1.1) < 1e-9 and app.credits_obj().entries[0]["view"][2] == 1.1, "Mausrad vergroessert"
+    cell0 = ed.cr.cells(len(ed.cr.pages[0]))[0]
+    ed._press(ev19(cell0[0] + 8, cell0[1] + 8))
+    ed._motion(ev19(cell0[0] + 8 - 30, cell0[1] + 8))
+    assert ed.drag and "pan" in ed.drag and c0_.cfx != 0.5, "Bild im Kasten verschoben (cfx %.3f)" % c0_.cfx
+    ed._release(ev19(cell0[0] + 8 - 30, cell0[1] + 8))
+    assert app.credits_obj().entries[0]["view"][0] == round(c0_.cfx, 12) or abs(app.credits_obj().entries[0]["view"][0] - c0_.cfx) < 1e-9
+    assert app.project_dict()["clips"][e0["clip"]]["cview"][2] == 1.1, "Ausschnitt im Projekt"
+    app._undo_tick(force=True)
+    ed.sel = 0
+    ed.reset_view()
+    assert (c0_.cfx, c0_.cfy, c0_.czoom) == (0.5, 0.5, 1.0), "Ausschnitt zuruecksetzen"
+    ed.mode.set("swap")
     ed.sel = 0
     nb = len(ed.entries())
     ed.hide_sel()

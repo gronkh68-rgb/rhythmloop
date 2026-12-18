@@ -1,5 +1,9 @@
 Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei. Wer 3.6.1 oder neuer hat: *Updates* im Kopf des Fensters.
 
+**Neu in 3.9.4 - Bearbeitungsfenster skaliert richtig, Bild im Kasten verschieben**
+- Das Fenster „Quellenverzeichnis bearbeiten“ richtet die Vorschau oben aus und passt sie beim Vergrößern/Maximieren an den freien Platz an (vorher saß sie bei großen Fenstern unten links).
+- Neuer Modus „Ziehen: Bild im Kasten verschieben“; Mausrad vergrößert das Bild im Kasten, „Bildausschnitt zurücksetzen“ stellt die Mitte wieder her. Der Ausschnitt wirkt auch im fertigen Video und wird im Projekt gespeichert (Web-Version ebenso).
+
 **3.9.3 - Fehlerbehebung e621-Suche**
 - Die Suche stürzt bei unerwartet geformten Antworten der Schnittstelle (z. B. eine Liste statt eines Objekts) nicht mehr mit „list object has no attribute get“ ab; einzelne kaputte Treffer werden übersprungen. Fehlermeldungen nennen jetzt die Stelle im Programm.
 
