@@ -40,6 +40,14 @@ class TestE621(unittest.TestCase):
         self.assertEqual(p[0]["page"], "https://e621.net/posts/1")
         self.assertEqual(e621.clip_info(p[2])["source"], "https://e621.net/posts/5")
         self.assertEqual(e621.parse_posts(None), [])
+        p1 = post(11)
+        for odd in ([p1], {"posts": [p1, "x", 5, None, [1]]}, {"posts": "kaputt"}, {"success": False, "reason": "x"}, []):
+            e621.parse_posts(odd)                                            # darf nie abstuerzen
+        self.assertEqual([x["id"] for x in e621.parse_posts([p1])], [11])
+        q = post(12)
+        q["tags"], q["score"], q["preview"], q["file"]["size"] = ["liste"], 7, "kein dict", None
+        r = e621.parse_posts({"posts": [q]})
+        self.assertEqual((r[0]["artist"], r[0]["score"], r[0]["preview"]), ("", 7, None))
         bad = post(9)
         bad["file"]["url"] = "http://evil.example/x.gif"
         self.assertEqual(e621.parse_posts({"posts": [bad]}), [])

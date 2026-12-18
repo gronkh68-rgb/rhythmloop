@@ -67,27 +67,41 @@ def build_query(tags="", rating="s", types=("gif",), max_duration=0, order=""):
     return " ".join(parts[:38])
 
 
+def _d(x):
+    """Dict oder leeres Dict (die Schnittstelle liefert nicht immer die erwartete Form)."""
+    return x if isinstance(x, dict) else {}
+
+
 def _artists(post):
-    tags = ((post.get("tags") or {}).get("artist")) or []
-    return [a for a in tags if a and a not in IGNORED_ARTISTS]
+    tags = _d(post.get("tags")).get("artist")
+    tags = tags if isinstance(tags, list) else []
+    return [a for a in tags if isinstance(a, str) and a and a not in IGNORED_ARTISTS]
 
 
 def parse_posts(data):
-    """Antwort von posts.json -> Liste einfacher Dicts; Beitraege ohne Datei-Adresse (gesperrt) fehlen."""
+    """Antwort von posts.json -> Liste einfacher Dicts; Beitraege ohne Datei-Adresse (gesperrt) oder in unerwarteter Form fehlen."""
+    posts = data if isinstance(data, list) else _d(data).get("posts")
     out = []
-    for p in (data or {}).get("posts") or []:
-        f = p.get("file") or {}
-        url, ext = f.get("url"), (f.get("ext") or "").lower()
-        if not url or ext not in TYPES or not host_ok(url):
-            continue
-        pre = ((p.get("preview") or {}).get("url")) or ((p.get("sample") or {}).get("url"))
-        art = _artists(p)
-        out.append({"id": int(p["id"]), "url": url, "ext": ext, "size": int(f.get("size") or 0),
-                    "width": int(f.get("width") or 0), "height": int(f.get("height") or 0),
-                    "preview": pre if pre and host_ok(pre) else None,
-                    "rating": (p.get("rating") or "?"), "score": int(((p.get("score") or {}).get("total")) or 0),
-                    "duration": float(p.get("duration") or 0.0), "artists": art, "artist": ", ".join(art),
-                    "page": POST_URL % int(p["id"])})
+    for p in posts if isinstance(posts, list) else []:
+        try:
+            if not isinstance(p, dict):
+                continue
+            f = _d(p.get("file"))
+            url, ext = f.get("url"), str(f.get("ext") or "").lower()
+            if not url or ext not in TYPES or not host_ok(url):
+                continue
+            pre = _d(p.get("preview")).get("url") or _d(p.get("sample")).get("url")
+            art = _artists(p)
+            score = p.get("score")
+            score = score.get("total") if isinstance(score, dict) else score
+            out.append({"id": int(p["id"]), "url": url, "ext": ext, "size": int(f.get("size") or 0),
+                        "width": int(f.get("width") or 0), "height": int(f.get("height") or 0),
+                        "preview": pre if isinstance(pre, str) and host_ok(pre) else None,
+                        "rating": str(p.get("rating") or "?"), "score": int(score or 0),
+                        "duration": float(p.get("duration") or 0.0), "artists": art, "artist": ", ".join(art),
+                        "page": POST_URL % int(p["id"])})
+        except (KeyError, TypeError, ValueError):
+            continue            # einzelner kaputter Beitrag darf die Suche nicht abbrechen
     return out
 
 

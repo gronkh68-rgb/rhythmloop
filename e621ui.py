@@ -2,6 +2,7 @@
 """Suchfenster fuer e621: Tags, Filter, Vorschaubilder zum Anklicken, Auswahl laden und direkt in den Editor einfuegen."""
 import io
 import os
+import traceback
 import tkinter as tk
 from tkinter import ttk
 
@@ -152,8 +153,14 @@ class E621Dialog:
         self._status("Suche läuft ...")
 
         def work():
-            posts = client.search(q, page)
-            return posts, {p["id"]: client.preview(p) for p in posts}
+            try:
+                posts = client.search(q, page)
+                return posts, {p["id"]: client.preview(p) for p in posts}
+            except SystemExit:
+                raise
+            except Exception as ex:     # noqa: BLE001 - Fehlerstelle mitmelden, damit sich Probleme der echten Schnittstelle finden lassen
+                fr = traceback.extract_tb(ex.__traceback__)[-1]
+                raise RuntimeError("%s: %s (%s Zeile %d)" % (type(ex).__name__, ex, os.path.basename(fr.filename), fr.lineno))
 
         def done(res):
             if gen != self.gen or not self.win.winfo_exists():

@@ -1,5 +1,8 @@
 Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei. Wer 3.6.1 oder neuer hat: *Updates* im Kopf des Fensters.
 
+**3.9.3 - Fehlerbehebung e621-Suche**
+- Die Suche stürzt bei unerwartet geformten Antworten der Schnittstelle (z. B. eine Liste statt eines Objekts) nicht mehr mit „list object has no attribute get“ ab; einzelne kaputte Treffer werden übersprungen. Fehlermeldungen nennen jetzt die Stelle im Programm.
+
 **Neu in 3.9.2 - Bearbeitungsfenster für das Quellenverzeichnis**
 - Neues Fenster mit Seitenauswahl: Clips per Maus auf andere Plätze oder andere Seiten ziehen, Namen ändern, Clips ausnehmen, Clips pro Seite einstellen. Reihenfolge wird im Projekt gespeichert.
 
