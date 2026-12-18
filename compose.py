@@ -166,6 +166,14 @@ def resize_nn(img, w, h):
     return img[ys][:, xs]
 
 
+def resize_smooth(img, w, h, box=None):
+    """Glatte Skalierung (bilinear, beim Verkleinern mit Vorab-Mittelung) statt Punktabtastung; box = Ausschnitt (x0, y0, x1, y1) der Quelle."""
+    from PIL import Image
+    if box is None and img.shape[1] == w and img.shape[0] == h:
+        return img
+    return np.asarray(Image.fromarray(np.ascontiguousarray(img)).resize((int(w), int(h)), Image.BILINEAR, box=box, reducing_gap=2.0))
+
+
 def fit_size(sw, sh, W, H):
     """Groesse (w, h), in der ein sw x sh grosses Bild ganz in W x H passt (Einpassen)."""
     sc = min(W / sw, H / sh)
@@ -225,7 +233,7 @@ def fit_frame(img, W, H, fit="cover", bg_blur=0.5, bg_dim=0.35, bg_color="#00000
         return img
     if fit in FIT_BG:
         w, h = fit_size(sw, sh, W, H)
-        fg = img if (sw, sh) == (w, h) else resize_nn(img, w, h)
+        fg = img if (sw, sh) == (w, h) else resize_smooth(img, w, h)
         if (w, h) == (W, H):
             return fg
         out = _background(img, fg, W, H, fit, float(bg_blur), float(bg_dim), bg_color).copy()
@@ -236,14 +244,12 @@ def fit_frame(img, W, H, fit="cover", bg_blur=0.5, bg_dim=0.35, bg_color="#00000
         w, h = fit_size(sw, sh, W, H)
         out = np.zeros((H, W, 3), np.uint8)
         y0, x0 = (H - h) // 2, (W - w) // 2
-        out[y0:y0 + h, x0:x0 + w] = resize_nn(img, w, h)
+        out[y0:y0 + h, x0:x0 + w] = resize_smooth(img, w, h)
         return out
     sc = max(W / sw, H / sh)
     cw, ch = W / sc, H / sc                                   # sichtbarer Ausschnitt in Quellpixeln
     x0, y0 = (sw - cw) / 2, (sh - ch) / 2
-    ys = np.clip((y0 + (np.arange(H) + 0.5) * ch / H).astype(int), 0, sh - 1)
-    xs = np.clip((x0 + (np.arange(W) + 0.5) * cw / W).astype(int), 0, sw - 1)
-    return img[ys][:, xs]
+    return resize_smooth(img, W, H, (max(0.0, x0), max(0.0, y0), min(float(sw), x0 + cw), min(float(sh), y0 + ch)))
 
 
 def _mix(a, b, p):
@@ -568,7 +574,7 @@ class Composer:
         """Bild an die Stelle der Ebene setzen: (Teilbild, x, y); Vollbild bei scale 1."""
         if s.scale < 0.999:
             sw, sh = max(2, int(self.W * s.scale)), max(2, int(self.H * s.scale))
-            return resize_nn(img, sw, sh), int(round(s.px * self.W - sw / 2)), int(round(s.py * self.H - sh / 2))
+            return resize_smooth(img, sw, sh), int(round(s.px * self.W - sw / 2)), int(round(s.py * self.H - sh / 2))
         return img, 0, 0
 
     def _overlay_fx(self, frame, tr, t, b):
@@ -603,7 +609,7 @@ class Composer:
             img = self._seg_frame(s, t, b, fade=False)
             if s.scale < 0.999:
                 sw, sh = max(2, int(self.W * s.scale)), max(2, int(self.H * s.scale))
-                img = resize_nn(img, sw, sh)
+                img = resize_smooth(img, sw, sh)
                 x, y = int(round(s.px * self.W - sw / 2)), int(round(s.py * self.H - sh / 2))
             else:
                 x = y = 0

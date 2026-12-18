@@ -1,5 +1,8 @@
 Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei. Wer 3.6.1 oder neuer hat: *Updates* im Kopf des Fensters.
 
+**3.9.5 - Schärfere Vorschau**
+- Clips wirkten in der Vorschau teils verpixelt, weil Bilder beim Anpassen ohne Glättung (Punktabtastung) skaliert wurden. Skalierung jetzt glatt (Zuschneiden, Einpassen, Bild-in-Bild, Quellenverzeichnis). Der Export war bereits in Ausgabegröße von ffmpeg skaliert; nur Overlays profitieren dort ebenfalls.
+
 **Neu in 3.9.4 - Bearbeitungsfenster skaliert richtig, Bild im Kasten verschieben**
 - Das Fenster „Quellenverzeichnis bearbeiten“ richtet die Vorschau oben aus und passt sie beim Vergrößern/Maximieren an den freien Platz an (vorher saß sie bei großen Fenstern unten links).
 - Neuer Modus „Ziehen: Bild im Kasten verschieben“; Mausrad vergrößert das Bild im Kasten, „Bildausschnitt zurücksetzen“ stellt die Mitte wieder her. Der Ausschnitt wirkt auch im fertigen Video und wird im Projekt gespeichert (Web-Version ebenso).

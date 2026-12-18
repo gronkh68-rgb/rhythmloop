@@ -1,3 +1,3 @@
 """Programmversion. Beim Release muss der Tag "v<__version__>" heissen (der Workflow prueft das)."""
-__version__ = "3.9.4"
+__version__ = "3.9.5"
 REPO = "gronkh68-rgb/rhythmloop"

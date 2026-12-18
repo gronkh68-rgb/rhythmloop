@@ -504,3 +504,16 @@ class TestAudioMix(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSmooth(unittest.TestCase):
+    def test_glatte_skalierung(self):
+        img = np.zeros((8, 8, 3), np.uint8)
+        img[:, 4:] = 255
+        up = cp.fit_frame(img, 32, 32, "cover")
+        self.assertEqual(up.shape, (32, 32, 3))
+        self.assertTrue(((up[:, :, 0] > 0) & (up[:, :, 0] < 255)).any(), "Kante wird weich statt blockig")
+        chk = np.indices((64, 64)).sum(0) % 2 * 255                 # feines Schachbrett verkleinert -> Grau statt Aliasing
+        small = cp.fit_frame(np.repeat(chk[:, :, None], 3, 2).astype(np.uint8), 16, 16, "cover")
+        self.assertLess(abs(float(small.mean()) - 127.5), 40)
+        self.assertLess(int(small.max()) - int(small.min()), 120)
