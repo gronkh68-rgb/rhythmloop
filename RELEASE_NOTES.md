@@ -1,5 +1,8 @@
 Windows-EXE (64 Bit): ZIP entpacken, `RhythmLoop.exe` starten. SHA256 siehe `.sha256`-Datei. Wer 3.6.1 oder neuer hat: *Updates* im Kopf des Fensters.
 
+**3.9.6 - Quellen-Editor: Rückgängig und Wiederaufnehmen**
+- Im Bearbeitungsfenster gibt es „Rückgängig“ / „Wiederholen“ (auch Strg+Z / Strg+Y) und „Entfernte wieder aufnehmen“ für Clips, die mit „Nicht nennen“ aus dem Abspann genommen wurden. Auch in der Web-Version.
+
 **3.9.5 - Schärfere Vorschau**
 - Clips wirkten in der Vorschau teils verpixelt, weil Bilder beim Anpassen ohne Glättung (Punktabtastung) skaliert wurden. Skalierung jetzt glatt (Zuschneiden, Einpassen, Bild-in-Bild, Quellenverzeichnis). Der Export war bereits in Ausgabegröße von ffmpeg skaliert; nur Overlays profitieren dort ebenfalls.
 

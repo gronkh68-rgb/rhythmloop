@@ -76,6 +76,13 @@ class CreditsEditor:
         tk.Label(bot, text="Clips pro Seite", fg=C["dim"], bg=C["bg"], font=app.f_small).pack(side="left")
         app._spin(bot, app.cr_per, 1, 12, 1, width=5, cmd=self._per_changed, fmt="%.0f").pack(side="left", padx=8)
         app._btn(bot, "Automatische Reihenfolge", self.reset_order, bg=C["bg"], w=190).pack(side="left", padx=8)
+        app._btn(bot, "Entfernte wieder aufnehmen", self.restore_hidden, bg=C["bg"], w=210).pack(side="left", padx=4)
+        app._btn(bot, "Rückgängig", self.undo, bg=C["bg"], w=100).pack(side="left", padx=4)
+        app._btn(bot, "Wiederholen", self.redo, bg=C["bg"], w=100).pack(side="left", padx=4)
+        for seq in ("<Control-z>", "<Control-Z>"):
+            self.win.bind(seq, lambda e: self.undo())
+        for seq in ("<Control-y>", "<Control-Y>"):
+            self.win.bind(seq, lambda e: self.redo())
         app._btn(bot, "Schließen", self.close, primary=True, bg=C["bg"], w=90).pack(side="right")
         self.refresh()
         self._tick()
@@ -166,6 +173,36 @@ class CreditsEditor:
         self.app._cr_info()
         self.app._redraw_tl()
         self.app._refresh_preview(force=True)
+        self.refresh()
+
+    def _after_undo(self):
+        self.app._cr_cache = None
+        self.key = None
+        self.sel = None
+        self.app._cr_info()
+        self.refresh()
+
+    def undo(self):
+        self.app.undo()
+        self._after_undo()
+
+    def redo(self):
+        self.app.redo()
+        self._after_undo()
+
+    def restore_hidden(self):
+        """Alle mit „Nicht nennen“ ausgenommenen Clips, die im Video vorkommen, wieder ins Verzeichnis aufnehmen."""
+        app = self.app
+        app._undo_tick(force=True)
+        used = {s.clip for s in app.segs if getattr(s, "kind", "clip") == "clip" and s.clip is not None}
+        back = [c for i, c in enumerate(app.clips) if i in used and not c.credit]
+        for c in back:
+            c.credit = True
+        app._cr_cache = None
+        app._cr_info()
+        app._redraw_tl()
+        app._refresh_preview(force=True)
+        app.set_status("%d Clip(s) wieder im Quellenverzeichnis." % len(back) if back else "Keine ausgenommenen Clips.")
         self.refresh()
 
     def reset_order(self):

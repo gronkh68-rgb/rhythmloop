@@ -5409,6 +5409,17 @@ def selftest(app, ffmpeg_out):
     ed.mode.set("swap")
     ed.sel = 0
     nb = len(ed.entries())
+    app._undo_tick(force=True)
+    ed.hide_sel()
+    assert len(ed.entries()) == nb - 1
+    app._undo_tick(force=True)
+    ed.undo()
+    assert len(ed.entries()) == nb, "Rueckgaengig holt ausgenommenen Clip zurueck"
+    ed.redo()
+    assert len(ed.entries()) == nb - 1, "Wiederholen nimmt ihn wieder aus"
+    ed.restore_hidden()
+    assert len(ed.entries()) == nb, "Entfernte wieder aufnehmen"
+    ed.sel = 0
     ed.hide_sel()
     assert len(ed.entries()) == nb - 1, "Nicht nennen"
     app.clips[ents[0]["clip"]].credit = True
